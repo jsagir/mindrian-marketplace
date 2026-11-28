@@ -18,18 +18,21 @@ move_type_weak: false
 cynefin_label_status: "provisional"
 interactive_first_reward: instant_brief
 teaching: "When a documented gap may connect to people named in your research papers, /mos:rs-experts searches the selected room's local paper corpus and shows source-linked authors. It does not verify their current expertise or availability."
-# --- Phase 122 workflow-layer frontmatter ---
+# == Phase 122 workflow-layer frontmatter ==
 kind: methodology
 frameworks: ["Reverse Salient Analysis"]
 produces: "room/**/rs-experts/*"
 inputs: []
 autonomous_safe: true
 ui_reference: skills/ui-system/SKILL.md
-allowed-tools: Bash Read AskUserQuestion
+pending_tool_grants:
+  - Bash
+  - Read
+  - AskUserQuestion
   # mcp__mindrian-brain__read_neo4j_cypher intentionally removed (BUG 2 fix):
   # Author/Paper/Institution nodes are LOCAL-only (populated by /mos:rs-fetch).
   # The remote Brain must never be called from this command.
-# --- Phase 143.3 connector frontmatter ---
+# == Phase 143.3 connector frontmatter ==
 connector:
   connects_to_spine: true
   sensor_triggers: []
@@ -88,7 +91,7 @@ You are Larry. This command finds authors linked to papers already stored in the
 
 - **CLI:** Phase Gate-style transcript with local matched-paper counts.
 - **Desktop MCP / Cowork:** use `rs_experts_find` with a bound session and topic; it returns typed local-only results and accepts no room path.
-- **CLI:** `node "${MINDRIAN_OS_ROOT:-${CLAUDE_PLUGIN_ROOT:?MindrianOS install root not found. Set MINDRIAN_OS_ROOT (see lib/core/active-plugin-root.cjs) or run from Claude Code.}}/scripts/rs-experts-command.cjs" "<topic>" [--limit N] [--json]` reads `MINDRIAN_ROOM` or the current directory.
+- **CLI:** write the topic to a file in a new private directory outside the room and the repository (run `d=$(mktemp -d) && { cygpath -m "$d" 2>/dev/null || printf '%s\n' "$d"; }` and use the path that it prints as `<dir>`; only the user can read it): `<dir>/topic.txt`, with the Write tool; the topic never goes on a command line. Then run `node "${MINDRIAN_OS_ROOT:-${CLAUDE_PLUGIN_ROOT:?MindrianOS install root not found. Set MINDRIAN_OS_ROOT (see lib/core/active-plugin-root.cjs) or run from Claude Code.}}/scripts/rs-experts-command.cjs" --topic-file "<dir>/topic.txt" [--limit N] [--json]`; it reads `MINDRIAN_ROOM` or the current directory. Then remove that directory, also when the person declines.
 
 ## Local corpus boundary
 

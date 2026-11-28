@@ -18,7 +18,7 @@ teaching: "When you have multiple venture rooms and need to switch, list, or arc
 interactive_first_reward: --none (scripting only)
 ui_reference: skills/ui-system/SKILL.md
 allowed-tools: Read Write Bash Glob AskUserQuestion
-# --- Phase 172-06 CIRS R1 exclude (Canon Part 11) ---
+# == Phase 172-06 CIRS R1 exclude (Canon Part 11) ==
 connector:
   excluded: true
   reason: "Utility command. Multi-room registry management the navigator drives deliberately; an operator surface with no problem-state trigger."
@@ -236,9 +236,9 @@ Route to /mos:ignite after Step 2 (the adoption check -- Step 1 already captured
 
 ### Step 4: Register Room
 
-Run:
+Write the venture name, on one line, to a file in a new private directory outside the room and the repository (run `d=$(mktemp -d) && { cygpath -m "$d" 2>/dev/null || printf '%s\n' "$d"; }` and use the path that it prints as `<dir>`; only the user can read it): `<dir>/venture-name.txt`, with the Write tool; a name never goes on a command line. Run the command below (the stage is `Pre-Opportunity`, the default of the script). Then remove that directory, also when the person declines.
 ```bash
-bash "${MINDRIAN_OS_ROOT:-${CLAUDE_PLUGIN_ROOT:?MindrianOS install root not found. Set MINDRIAN_OS_ROOT (see lib/core/active-plugin-root.cjs) or run from Claude Code.}}/scripts/room-registry" create <slug> "<slug>" "<venture_name>" "Pre-Opportunity"
+bash "${MINDRIAN_OS_ROOT:-${CLAUDE_PLUGIN_ROOT:?MindrianOS install root not found. Set MINDRIAN_OS_ROOT (see lib/core/active-plugin-root.cjs) or run from Claude Code.}}/scripts/room-registry" create <slug> "<slug>" --name-file "<dir>/venture-name.txt"
 ```
 
 The registry create command automatically sets the new room as active and parks the previous one.

@@ -21,7 +21,7 @@ cynefin_label_status: "provisional"
 # gated External Mode fetch).
 interactive_first_reward: schema_preview
 teaching: "When the answer might live in another field, /mos:find-analogies runs SAPPhIRE and TRIZ against your problem to surface cross-domain matches. Most breakthroughs are borrowed structure."
-# --- Phase 122 workflow-layer frontmatter ---
+# == Phase 122 workflow-layer frontmatter ==
 kind: methodology
 frameworks: ["Four Lenses of Innovation", "TRIZ / Genrich Altshuller Innovation Algorithm"]
 produces: "room/**/analogies/*"
@@ -36,18 +36,15 @@ ui_reference: skills/ui-system/SKILL.md
 # restriction list (frontmatter contract), so this removes the per-spawn permission prompt
 # rather than granting a capability the command did not already have. Scoped to the invoking
 # turn; clears on the next message.
-allowed-tools:
+pending_tool_grants:
   - Read
   - Write
   - Glob
   - Bash
-  - mcp__mindrian-brain__brain_query
-  - mcp__mindrian-brain__read_neo4j_cypher
-  - mcp__mindrian-brain__brain_search
   - mcp__tavily__tavily-search
   - AskUserQuestion
   - Task
-# --- Phase 143.3 connector frontmatter ---
+# == Phase 143.3 connector frontmatter ==
 connector:
   connects_to_spine: true
   sensor_triggers: [SENS-01]
@@ -181,7 +178,7 @@ ORDER BY bridge IS NOT NULL DESC
 LIMIT 15
 ```
 
-3. Run `brain_search_semantic` with the abstract function description as query text
+3. Call `mcp__mindrian-brain__brain_search` with a generic domain handle only as `query` (the TRIZ parameter names, or one to three plain keywords that name a field); when no generic handle exists, ask the person and send nothing
 
 4. Merge Brain results with LLM candidates, deduplicate, rank by structural fitness
 
