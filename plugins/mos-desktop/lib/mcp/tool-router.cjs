@@ -58,6 +58,7 @@ const { DIRECTIONS } = require('../core/direction-convention.cjs');
 // resolves byte-identically to legacy, since the resolver's own reg.active
 // leg is the same demoted fallback resolveActiveRoom always was.
 const { resolveEffectiveSessionId } = require('../core/session-binding.cjs');
+const { WriteUnitBusyError } = require('../core/navigation/write-unit.cjs');
 const sessionRoom = require('./session-room.cjs');
 // Phase 212-03: the portable Grounding Guard critic core (D4 thin-wrapper
 // contract). criticRule is a PURE function of the D1 payload; requiring it here
@@ -364,7 +365,7 @@ const ROOM_STATE_COMMANDS = [
 const ROOM_CONTENT_COMMANDS = [
   'new-project', 'setup', 'update', 'help', 'detect-integrations',
   'scan-opportunities', 'list-opportunities', 'file-opportunity',
-  'list-funding', 'create-funding', 'update-funding-stage',
+  'list-funding', 'create-funding', 'update-funding-stage', 'funding',
   'generate-personas', 'list-personas', 'invoke-persona', 'analyze-perspectives'
 ];
 
@@ -394,10 +395,12 @@ const ANALYSIS_COMMANDS = [
   'causal-extract', 'causal-trace', 'causal-predict'
 ];
 
-// Router 6: intelligence (8 commands)
+// Router 6: intelligence (10 commands; grade-grant and eureka added by the
+// 2026-11-28 parity route cut, navigator decision)
 const INTELLIGENCE_COMMANDS = [
   'find-connections', 'build-thesis', 'compare-ventures', 'research',
-  'deep-grade', 'grade', 'leadership', 'whitespace'
+  'deep-grade', 'grade', 'leadership', 'whitespace',
+  'grade-grant', 'eureka'
 ];
 
 // Quick-260717-2vf (D-A): the three eureka compute subcommand names.
@@ -529,13 +532,15 @@ const EXPORT_COMMANDS = [
   'export', 'radar', 'dashboard', 'wiki', 'present', 'publish', 'snapshot'
 ];
 
-// Router 9: orchestration (22 commands)
+// Router 9: orchestration (25 commands; doctor, ignite and vault added by the
+// 2026-11-28 parity route cut, navigator decision)
 const ORCHESTRATION_COMMANDS = [
   'act', 'act-chain', 'act-swarm', 'act-dry-run',
   'rooms-list', 'rooms-new', 'rooms-open', 'rooms-close', 'rooms-archive', 'rooms-where',
   'scout', 'scout-health', 'scout-deadlines', 'scout-competitors', 'scout-hsi', 'scout-snapshot',
   'reanalyze', 'onboard', 'models', 'admin',
-  'hat-briefing', 'scheduled-tasks'
+  'hat-briefing', 'scheduled-tasks',
+  'doctor', 'ignite', 'vault'
 ];
 
 // RCA rooms-open-false-success (2026-07-27), structural half.
@@ -582,7 +587,12 @@ const UNIMPLEMENTED_MUTATING_ORCHESTRATION = new Set([
   // assumption A6 measured never reaches a leaf write). help stays out: its
   // description makes no write claim, so returning documentation is its
   // whole job, matching the rooms-list/rooms-where reasoning above.
-  'new-project', 'setup', 'update'
+  'new-project', 'setup', 'update',
+  // 2026-11-28 parity route cut: these three CLI commands change state (repair,
+  // create a room, write an export) and have no executing MCP branch, so they
+  // answer with the NOT EXECUTED banner. 'funding' (room_content) lists, adds and
+  // updates trackers, so it answers the same way and points to the instructions.
+  'doctor', 'ignite', 'vault', 'funding'
 ]);
 
 /**
@@ -598,7 +608,7 @@ const ALL_TOOL_COMMANDS = [
   'status', 'room', 'suggest-next',
   // room_content (CLI names)
   'new-project', 'setup', 'update', 'help',
-  'opportunities', 'persona',
+  'opportunities', 'persona', 'funding',
   // room_graph (CLI names)
   'graph', 'query', 'reason', 'visualize',
   // methodology
@@ -615,7 +625,8 @@ const ALL_TOOL_COMMANDS = [
   'export', 'radar', 'dashboard', 'wiki', 'present', 'publish', 'snapshot',
   // orchestration - CLI names
   'act', 'rooms', 'scout', 'reanalyze', 'onboard', 'models', 'admin',
-  'hat-briefing', 'scheduled-tasks'
+  'hat-briefing', 'scheduled-tasks',
+  'doctor', 'ignite', 'vault'
 ];
 
 // Write-tools that trigger intelligence cascade after operations
@@ -1134,6 +1145,7 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
         case 'new-project':
         case 'setup':
         case 'update':
+        case 'funding':
         case 'help': {
           const ref = loadReference(pluginRoot, command);
           const state = loadRoomState(roomDir);
@@ -1722,6 +1734,14 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
           + formatSuggestedNext('room_state', { command: 'analyze' }, 'Portfolio read - analyze the room for new patterns'));
       }
 
+      // 2026-11-28 parity route cut: /mos:eureka is the eureka research
+      // perspective (see EUREKA_PERSPECTIVE_POINTER). It answers the pointer and
+      // runs nothing here, the same as the eureka-run/status/report names.
+      if (command === 'eureka') {
+        return textResponse('## Command: eureka\n\n' + EUREKA_PERSPECTIVE_POINTER
+          + formatSuggestedNext('research_run', { op: 'perspective_recall', perspective: 'eureka' }, 'Eureka is a research perspective - run perspective_recall to surface candidates'));
+      }
+
       // intern-w1-research-reach-broken: research is a fetch operation, not a
       // reasoning-only doc+state echo like its INTELLIGENCE_COMMANDS siblings
       // (grade, whitespace, etc.) - it needs its own pipeline, not buildContext().
@@ -1775,9 +1795,19 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
           .describe('Optional, file-meeting only. Supply together with claim_text to write one typed DIKW claim (fact, causal, heuristic, anomaly_cue, mental_model, or assumption) through the same writeClaimNode primitive claim_write uses, then render a gate_render confirmation card. Omit both to get the reference-only protocol response.'),
         claim_text: z.string().min(1).max(10000).optional()
           .describe('Optional, file-meeting only. The atomic claim sentence to write when paired with knowledge_type. Omit both to get the reference-only protocol response.'),
+        meeting_id: z.string().min(1).max(200).optional()
+          .describe('Optional, file-meeting claim only. Stable meeting id; with segment it keys the claim as <meeting_id>#t<NNNN>.'),
+        segment: z.number().int().min(0).max(999999).optional()
+          .describe('Optional, file-meeting claim only. 0-based speaker-turn number the claim came from.'),
+        claim_index: z.number().int().min(0).max(999).optional()
+          .describe('Optional, file-meeting claim only. 0-based claim index inside its turn, for more than one claim per turn.'),
+        speaker: z.string().min(1).max(200).optional()
+          .describe('Optional, file-meeting claim only. The speaker of that turn.'),
+        meeting_date: z.string().min(1).max(64).optional()
+          .describe('Optional, file-meeting claim only. Meeting date (ISO, for example 2026-11-30); the claim is valid from it.'),
       }),
     },
-    async ({ command, context, knowledge_type, claim_text }, extra) => {
+    async ({ command, context, knowledge_type, claim_text, meeting_id, segment, claim_index, speaker, meeting_date }, extra) => {
       const roomDir = resolveToolRoomDir(extra, bootRoomDir, surface);
       const state = loadRoomState(roomDir);
 
@@ -1819,12 +1849,38 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
             // is built FROM writeResult's own return value, never asserted
             // independently. A success shape is structurally impossible
             // without the write having actually happened.
+            // Claim-writer integrity fix item 4 (2026-12-02): the segment key
+            // is per claim, never the whole context. Before this fix the full
+            // context (often the transcript) was the key, so two claims filed
+            // with one context in one session shared a node id and the second
+            // overwrote the first. With meeting_id and segment the key is
+            // <meeting_id>#t<NNNN> (plus #c<NN> for a second claim in one
+            // turn). Without them sourceSegment stays unset and the writer
+            // keys on the claim text.
+            let segmentKey;
+            if (typeof meeting_id === 'string' && meeting_id.length > 0 && Number.isInteger(segment)) {
+              segmentKey = meeting_id + '#t' + String(segment).padStart(4, '0');
+              if (Number.isInteger(claim_index)) segmentKey += '#c' + String(claim_index).padStart(2, '0');
+            }
+            const meetingProps = {};
+            if (typeof meeting_id === 'string' && meeting_id.length > 0) meetingProps.meeting_id = meeting_id;
+            if (typeof meeting_date === 'string' && meeting_date.length > 0) meetingProps.meeting_date = meeting_date;
             writeResult = meetingNavigation.writeClaimNode(db, {
               knowledge_type: knowledge_type,
               text: claim_text,
               sessionId: sessionId,
-              sourceSegment: context,
+              sourceSegment: segmentKey,
+              sourceSpeaker: typeof speaker === 'string' ? speaker : undefined,
+              eventTime: meeting_date,
+              extraProps: meetingProps,
             });
+          } catch (e) {
+            // Claim-writer integrity: a busy write lock is a typed, retryable refusal, never an untyped throw.
+            // No user value rides the refusal. Any other error is rethrown. The finally still closes the handle.
+            if (e instanceof WriteUnitBusyError || (e && e.name === 'WriteUnitBusyError')) {
+              return textResponse(JSON.stringify({ ok: false, reason: 'room_db_busy', retryable: true, room_dir: targetDir }), true);
+            }
+            throw e;
           } finally {
             meetingNavigation.closeRoomDbForCaller(db);
           }
@@ -1894,12 +1950,17 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
           const gateParts = [
             '## File Meeting: claim written, awaiting confirmation',
             'Claim node ' + writeResult.node_id + ' was written at review_status proposed through writeClaimNode; it is NOT confirmed.',
+          ];
+          if (typeof writeResult.previous_version === 'string') {
+            gateParts.push('This is a new version of confirmed claim ' + writeResult.previous_version + '. That claim keeps its text and its confirmed status and is closed in time (valid_to, invalidated_at).');
+          }
+          gateParts.push(
             '**gate_id:** ' + rendered.card.gate_id,
             'Call gate_answer with this gate_id to ratify it: an approve verdict writes a decision node sourced from this claim, confirms the claim through navigation.confirmNode when the room\'s verification floor is met, and otherwise files it as needs evidence, as the card says before the click. The five-perspective subagent fan-out remains unreachable here (no Agent tool, no subagent registry on this surface); this is the MCP-reachable, reduced form of the CLI protocol.',
             '',
             '### Rendered Card',
             JSON.stringify(rendered.rendered, null, 2),
-          ];
+          );
           return textResponse(gateParts.join('\n') + formatSuggestedNext('gate_answer', { gate_id: rendered.card.gate_id, chosen: ['approve'], verdict: 'approve' }, 'Claim proposed and gate rendered - answer the gate to ratify it'));
         }
 
