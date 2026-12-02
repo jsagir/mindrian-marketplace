@@ -10,7 +10,7 @@
   Powered by PWS (Problems Worth Solving), an innovation methodology built and tested through 20 years of teaching practice.
   Engineered by Jonathan Sagir.
 
-  [![Version](https://img.shields.io/badge/version-2.0.0--beta.41-1E3A6E)](https://github.com/jsagir/mindrian-os-plugin/blob/main/CHANGELOG.md)
+  [![Version](https://img.shields.io/badge/version-2.0.0--beta.99-1E3A6E)](https://github.com/jsagir/mindrian-os-plugin/blob/main/CHANGELOG.md)
   [![License](https://img.shields.io/badge/license-BSL_1.1-C8A43C)](https://github.com/jsagir/mindrian-os-plugin/blob/main/LICENSE)
   [![Surfaces](https://img.shields.io/badge/CLI_+_Desktop_+_Cowork-2D6B4A)](https://github.com/jsagir/mindrian-os-plugin)
 
@@ -92,6 +92,16 @@ npx @mindrian_os/cli
 claude plugin marketplace add jsagir/mindrian-marketplace
 claude plugin install mos@mindrian-marketplace
 ```
+
+### Claude Desktop
+
+In the Claude Desktop app: open Customize, then Plugins, add the marketplace `jsagir/mindrian-marketplace`, and install **MindrianOS** (the `mos-desktop` entry). Do not install `mos` there; `mos` is for Claude Code in a terminal.
+
+- Larry and the room tools work in **Cowork** and in the **Code** tab. **Chat** gets the skills and commands.
+- The plugin runs its tools with Node.js 22.18.0 or newer on your computer.
+- Hooks and the status line exist only in Claude Code in a terminal.
+
+Or say "set up MindrianOS" with the Get MindrianOS skill installed, and it walks you through each step.
 
 ### Shell
 
