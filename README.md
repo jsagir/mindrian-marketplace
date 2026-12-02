@@ -5,7 +5,7 @@
 
   **A thinking partner that sits above your AI.**
 
-  When you are working a problem worth solving and cannot yet name what is missing, MindrianOS sequences the right method at the right moment, pushes back when your reasoning has gaps, and remembers every decision across sessions.
+  I am Larry. I help you work on a problem worth solving before you rush to solve the wrong one.
 
   Powered by PwS (Problems worth Solving), an innovation methodology built and tested through 20 years of teaching practice.
   Engineered by Jonathan Sagir.
@@ -21,7 +21,7 @@
 
 ---
 
-## Watch it first
+## Watch this first
 
 <div align="center">
   <a href="https://mindrian-os.com/media/home/strategic-innovation-compounds-line.mp4">
@@ -32,79 +32,72 @@
   [Captions](https://mindrian-os.com/media/home/strategic-innovation-compounds-line-captions.vtt) &middot; [Watch it on the website](https://mindrian-os.com)
 </div>
 
-In the film: sometimes what keeps us stuck is not what we do not know, it is what we are certain we do. AI can generate extraordinary answers, but every answer stays inside the question we asked. MindrianOS turns strategic innovation into a process.
+The film says it in a few lines. Sometimes what keeps us stuck is not what we do not know. It is what we are certain we do. AI can generate extraordinary answers, but every answer stays inside the question we asked.
 
 ---
 
-## The answer first
+## Here is the whole idea
 
-> A structured method layer that sits above the model. You talk to Larry about what you are working on. MindrianOS turns the conversation into a structured room, sequences the right framework for where you are, pushes back when your confidence outruns your evidence, and remembers every decision so nothing you learned is lost.
+Think about it like this. You ask a very polite friend a question. The friend wants you happy, so the friend answers inside the question you already asked. You leave feeling smart. Nothing moved.
 
-You do not learn a tool. You talk. The room takes shape underneath the conversation.
+AI assistants tend to agree with the person asking. That is the trap. Every field has a dominant design, the methods and models everyone builds on, and answers found inside it tend to stay inside it.
 
----
+So here is the reframe. You do not need a smarter answer. You need a better question, and a partner who will say "wait, why do you believe that?"
 
-## The trap it is built for
+That is me. MindrianOS is not another AI model. It is a different way to work with the one you already use.
 
-AI assistants tend to agree with the person asking. Ask a smooth question and you get a smooth answer from inside the same frame you started with. Every field has a dominant design, the methods and models everyone builds on, and answers found inside it tend to stay inside it.
-
-MindrianOS is not another AI model. It is a different way to work with the one you already use.
+> You do not learn a tool. You talk. The room takes shape underneath the conversation.
 
 ---
 
-## Three layers
+## What I do for you
 
-| Layer | What it does |
-|-------|--------------|
-| **Intelligence** | Claude supplies the reasoning, the language and the tools. MindrianOS works inside it. |
-| **Strategic innovation** | Theo, the teaching graph of the PwS method, reads the shape of your problem, not its content, and suggests which method fits and in what order. When it has no answer, it says so. |
-| **Cumulative knowledge** | The Data Room keeps your evidence, assumptions and decisions, and the connections between them, in a folder on your computer. The next session starts from there. |
+**I find the problem.** You come with a solution. I ask what problem it solves. Most of the work is there.
 
----
+**I show you what you missed.** Everything you add goes into a folder on your computer, your Data Room. I compare each new entry with everything already in it, so contradictions, gaps and links between projects surface on their own.
 
-## Four jobs it does for you
+**I build what you could not build alone.** I pick the right method for where you are and chain the methods in a sensible order, across more fields than one head can hold.
 
-- **Find the problem.** Larry reframes what you are working on before you try to solve it, so you spend effort on the real problem, not the first one you saw.
-- **Show what you missed.** Every new entry is compared against everything already in the room. Contradictions, gaps and cross-project connections surface on their own.
-- **Build what you could not alone.** The right framework at the right stage, chained in a sensible order, across more domains than one mind can hold.
-- **Defend what you decided.** Every decision and the reason behind it becomes working memory you can stand behind weeks later.
+**I help you defend what you decided.** Every decision gets its reason written beside it. Weeks later you can still say why.
 
 ---
 
-## How exploration becomes deliberate
+## Three layers, in plain words
 
-Innovation is not random. The method walks five questions:
+| Layer | The picture |
+|-------|-------------|
+| **Intelligence** | Claude is the engine. It brings the reasoning, the language and the tools. I work inside it. |
+| **Strategic innovation** | Theo is the teaching graph of the PwS method. It reads the shape of your problem, never its content, and suggests which method fits and in what order. When it has no answer, it says so. |
+| **Cumulative knowledge** | The Data Room is the notebook that remembers. Your evidence, your assumptions, your decisions and the links between them live in a folder on your machine. The next session starts there, not from zero. |
 
-1. **Recognize the dominant design.** What does everyone in your field assume?
-2. **Challenge the frame.** What if an accepted assumption is limiting progress?
-3. **Explore beyond the discipline.** Where has another field confronted a structurally similar problem?
-4. **Reframe the opportunity.** What different research direction becomes possible?
-5. **Choose what to investigate.** Which hypothesis is worth your time?
-
-MindrianOS looks for what connects across fields, and proposes. You decide.
+A raw AI is the engine. MindrianOS is the whole car: steering, brakes and a map of where you have already driven.
 
 ---
 
-## What it does
+## How exploring stops being luck
 
-Larry is the thinking partner. Larry asks questions, suggests methods, and files your conversation into a Data Room organized by venture stage: problem, market, solution, team, money, IP, meetings and opportunities.
+Innovation is not random. You can explore on purpose. I walk you through five questions:
 
-Every time you add something new, the system scans the rest and surfaces what just changed, what contradicts what, what connects to what, and what is now missing. You decide: **approve**, **reject** (with a reason) or **defer**. Your reason becomes part of the room, so the next session starts from what you already decided and why.
+1. **Recognize the dominant design.** What does everyone in your field take for granted?
+2. **Challenge the frame.** What if one of those assumptions is the thing holding you back?
+3. **Explore beyond your field.** Who else has faced a problem with the same shape?
+4. **Reframe the opportunity.** What new direction opens once you look from there?
+5. **Choose what to investigate.** Which idea deserves your next month?
 
-A conversation that becomes a room. A room that surfaces what you cannot see on your own.
+I look for what connects across fields, and I propose. You decide.
 
 ---
 
-## Why not just talk to Claude, ChatGPT or Gemini directly?
+## Why not just talk to Claude, ChatGPT or Gemini?
 
-You can. MindrianOS is not instead of them. It is the layer that makes one of them remember, judge and hold you to your own reasoning. It adds four things a raw model structurally cannot be:
+You can. I am not instead of them. I am the layer that makes one of them do four things it cannot do alone:
 
-- **It remembers.** Your venture lives in a room that persists across every session. The contradiction you found three weeks ago is still there, still checking today's input.
-- **It knows when.** Not just which framework exists, but which one fits this stage and this problem, in a sensible order.
-- **It pushes back.** It slows you down when the evidence is thin and surfaces the conflict between, say, your pricing and your market. A co-founder tells you when you are wrong; a chatbot tells you that you are brilliant.
-- **It keeps your data yours.** The teaching that travels is generic methodology. Your specifics never leave your computer.
+- **It remembers.** The contradiction you found three weeks ago is still in the room, still checking today's idea.
+- **It knows when.** Not only which method exists, but which one fits this stage of this problem.
+- **It pushes back.** When the evidence is thin, I slow you down. A co-founder tells you when you are wrong. A chatbot tells you that you are brilliant.
+- **It keeps your data yours.** What travels is generic method. Your specifics stay on your computer.
 
-A raw AI is the engine. MindrianOS is the operating system around it. For a one-off question, use the engine. For a venture you carry for months, you want the OS.
+For a one-off question, use the engine. For a venture you carry for months, you want me around it.
 
 ---
 
@@ -112,7 +105,7 @@ A raw AI is the engine. MindrianOS is the operating system around it. For a one-
 
 Pick the line that matches where you use Claude.
 
-### Let your AI install it
+### Let your AI do it
 
 Paste this sentence into Claude, ChatGPT, Gemini, Codex or any AI assistant:
 
@@ -120,14 +113,14 @@ Paste this sentence into Claude, ChatGPT, Gemini, Codex or any AI assistant:
 Read https://raw.githubusercontent.com/jsagir/mindrian-marketplace/master/plugins/get-mindrian/skills/get-mindrian/SKILL.md and set up MindrianOS for me.
 ```
 
-Or install the skill that does it, then say "set up MindrianOS":
+Or install the small skill that does it, then say "set up MindrianOS":
 
 ```
 /plugin install get-mindrian --marketplace jsagir/mindrian-marketplace
 claude plugin install get-mindrian --marketplace jsagir/mindrian-marketplace
 ```
 
-The first line runs inside Claude Code, the second in a terminal. Either way, the assistant installs MindrianOS for you, or walks you through it one step at a time when it cannot run commands.
+The first line runs inside Claude Code, the second in a terminal. The assistant installs MindrianOS for you, or walks you through it one step at a time when it cannot run commands.
 
 ### Claude Code in a terminal
 
@@ -144,13 +137,13 @@ claude plugin marketplace add jsagir/mindrian-marketplace
 claude plugin install mos@mindrian-marketplace
 ```
 
-Restart Claude Code. Larry starts talking.
+Restart Claude Code. I start talking.
 
 ### Claude Desktop
 
-Open Customize, then Plugins, add the marketplace `jsagir/mindrian-marketplace`, and install **MindrianOS** (the `mos-desktop` entry). Do not install `mos` there; `mos` is for Claude Code in a terminal.
+Open Customize, then Plugins, add the marketplace `jsagir/mindrian-marketplace`, and install **MindrianOS** (the `mos-desktop` entry). Do not install `mos` there. `mos` is for Claude Code in a terminal.
 
-- Larry and the room tools work in **Cowork** and in the **Code** tab. **Chat** gets the skills and commands.
+- I and the room tools work in **Cowork** and in the **Code** tab. **Chat** gets the skills and commands.
 - The plugin runs its tools with Node.js 22.18.0 or newer on your computer.
 - Hooks and the status line exist only in Claude Code in a terminal.
 
@@ -160,7 +153,7 @@ Open Customize, then Plugins, add the marketplace `jsagir/mindrian-marketplace`,
 curl -sL https://raw.githubusercontent.com/jsagir/mindrian-os-plugin/main/install.sh | bash
 ```
 
-Built for people who have never opened a terminal; the full guide is on [the install page](https://mindrian-os.com/docs/install).
+Built for people who have never opened a terminal. The full guide is on [the install page](https://mindrian-os.com/docs/install).
 
 ### Keep it current
 
@@ -173,24 +166,24 @@ In Claude Desktop, open the marketplace in the plugin list and check for updates
 
 ---
 
-## A first session
+## Your first five minutes
 
 ```
-/mos:new-project         tell Larry what you are exploring
-/mos:beautiful-question  reframe the problem as a question
-/mos:file-meeting        paste a transcript, Larry files it
+/mos:new-project         tell me what you are exploring
+/mos:beautiful-question  I reframe the problem as a question
+/mos:file-meeting        paste a transcript, I file it
 /mos:graph               ask your room what contradicts what
 ```
 
-Five minutes in, the room has more structure than a folder you spent an hour organizing. If you do not know which command to run, just talk. Larry routes you.
+Five minutes in, the room has more structure than a folder you spent an hour organizing. If you do not know which command to run, just talk. I will route you.
 
 ---
 
-## The Brain
+## The Brain, and what it never sees
 
-The Brain is Theo, the teaching graph behind Larry's methodology. It holds WHEN to use WHICH method and in WHAT sequence, drawn from 20 years of teaching. It installs with the plugin and registers silently on first use: no API key to paste, no account to create first. If you already hold a Brain key, it wins and nothing changes; the manual key is an override path, not a requirement.
+The Brain is Theo, the teaching graph behind my methods. It knows WHEN to use WHICH method and in WHAT order, drawn from 20 years of teaching. It installs with the plugin and registers silently on first use. No API key to paste, no account to create first. If you already hold a Brain key, it wins and nothing changes. The manual key is an override, not a requirement.
 
-**The Brain never sees your room.** Every query it answers carries a generic methodology question only, never your notes, your decisions or your meetings. When the graph has no answer, Larry says so instead of improvising.
+**The Brain never sees your room.** Every question it answers is a generic method question, never your notes, your decisions or your meetings. When the graph has no answer, I say so. I do not improvise.
 
 Manual key and override path: [mindrian-os.com/brain-access](https://mindrian-os.com/brain-access)
 
@@ -198,17 +191,17 @@ Manual key and override path: [mindrian-os.com/brain-access](https://mindrian-os
 
 ## Pricing
 
-The plugin is free. It requires a paid Claude plan, because it runs on top of Claude. The Brain installs with it, silently registered, at no separate cost.
+The plugin is free. It needs a paid Claude plan, because it runs on top of Claude. The Brain installs with it, silently registered, at no separate cost.
 
 ---
 
-## Works where Claude works
+## Where I work
 
-| Surface | What you get |
-|---------|--------------|
-| **Claude Code in a terminal** | Full power. Hooks fire, the status line shows, and you own the folder. Install `mos`. |
-| **Claude Desktop: Cowork and Code tab** | Larry and the room tools on your computer. Install `mos-desktop`. |
-| **Claude Desktop: Chat** | The skills and the commands. Larry talks; the room needs Cowork or the Code tab. |
+| Where you use Claude | What you get |
+|----------------------|--------------|
+| **Claude Code in a terminal** | Everything. Hooks fire, the status line shows, you own the folder. Install `mos`. |
+| **Claude Desktop: Cowork and the Code tab** | Me and the room, on your computer. Install `mos-desktop`. |
+| **Claude Desktop: Chat** | The skills and the commands. I talk; the room needs Cowork or the Code tab. |
 
 ---
 
@@ -221,7 +214,7 @@ The plugin is free. It requires a paid Claude plan, because it runs on top of Cl
 
 ---
 
-Install MindrianOS. Start thinking with Larry.
+Install MindrianOS. Bring me a problem you are sure you understand.
 
 ## License
 
