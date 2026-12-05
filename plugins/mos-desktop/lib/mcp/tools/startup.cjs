@@ -5,14 +5,39 @@ const { resolveEffectiveSessionId, readSessionBindingGeneration } = require('../
 const { resolveMcpWriteRoom } = require('../session-room.cjs');
 const operations = require('../startup-operations.cjs');
 const roomApp = require('../room-app.cjs');
+const { listBlueprintFamilies } = require('../../core/room-skeleton-scaffold.cjs');
+// QA-02 Q-01: the blueprint enum is read from data/room-blueprints.json at
+// registration, never a frozen literal here; venture alone if the file cannot load.
+function blueprintEnum() {
+  const names = listBlueprintFamilies().map(f => f.family);
+  return names.length > 0 ? names : ['venture'];
+}
+// QA-02 Q-23: the room goal in the briefing: the job id, its plain label and the person's own words. A local
+// file read only; null when no goal is stored or the read fails.
+function goalForBriefing(roomDir) {
+  try {
+    const goal = require('../../hmi/jtbd-state.cjs').getGoal(roomDir);
+    if (!goal || typeof goal.jtbd !== 'string' || goal.jtbd.length === 0) return null;
+    const offer = require('../../core/section-registry.cjs').jobOffer(goal.jtbd);
+    return {
+      job_id: goal.jtbd,
+      label: offer && typeof offer.label === 'string' ? offer.label : goal.jtbd,
+      words: typeof goal.words === 'string' && goal.words.length > 0 ? goal.words : null,
+      set_at: typeof goal.set_at === 'string' ? goal.set_at : null,
+    };
+  } catch (_e) {
+    return null;
+  }
+}
 function response(data) { return { structuredContent: data, content: [{ type: 'text', text: JSON.stringify(data) }], ...(data.ok === false ? { isError: true } : {}) }; }
 function register(server, ctx) {
   roomApp.registerRoomApp(server);
   server.registerTool('room_create', {
     title: 'Prepare a new local room',
-    description: 'Prepare the first-room name, purpose and local-folder preview. Returns an F.0 approval gate; no room folder is created until the navigator answers that gate with gate_answer. Approved creation uses the existing room birth operation. Reject/defer creates nothing. Use only for a user requesting a new room; open existing rooms through room_list and room_bind. The returned receipt distinguishes creation from effective binding.',
+    description: 'Prepare the first-room name, purpose, blueprint and local-folder preview. Returns an F.0 approval gate; no room folder is created until the navigator answers that gate with gate_answer. Approved creation uses the existing room birth operation. Reject/defer creates nothing. Use only for a user requesting a new room; open existing rooms through room_list and room_bind. The returned receipt distinguishes creation from effective binding. Ask which blueprint fits: venture (default, 11 sections); exploration or hypothesis suit research. The preview shows each blueprint and its sections. The blueprint is fixed at birth.',
     inputSchema: z.object({ name: z.string().trim().min(1).max(100), purpose: z.string().trim().min(1).max(2000),
-      slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/).optional() }),
+      slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/).optional(),
+      blueprint: z.enum(blueprintEnum()).optional() }),
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }, _meta: roomApp.TOOL_META,
   }, async (input, extra) => {
     try { return response(await operations.prepareRoomCreation(server, ctx, resolveEffectiveSessionId(undefined, extra), input)); }
@@ -37,7 +62,7 @@ function register(server, ctx) {
       const briefing = navigation.withRoomTx(db, () => navigation.startRoomWorkday(db, room.dir, { roomId: room.slug, sessionId, navigatorId, bindingGen }));
       navigation.closeRoomDbForCaller(db); db = null;
       const next_move = await operations.nextMoveForWorkday(server, ctx, sessionId, room.dir, room.slug, briefing);
-      return response({ ok: true, room: room.slug, room_dir: room.dir, briefing: { ...briefing, next_move } });
+      return response({ ok: true, room: room.slug, room_dir: room.dir, briefing: { ...briefing, goal: goalForBriefing(room.dir), next_move } });
     } catch (_) { return response({ ok: false, reason: 'room_startup_failed' }); }
     finally { if (db) navigation.closeRoomDbForCaller(db); }
   });

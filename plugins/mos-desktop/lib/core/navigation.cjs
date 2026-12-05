@@ -109,6 +109,9 @@ module.exports = {
   //   findStaleDecisions is UNCHANGED for back-compat. Canon Part 8: LOCAL SQL only.)
   findStaleClaims: insights.findStaleClaims,
   findOpenQuestions: insights.findOpenQuestions,
+  // QA-02 Q-16: the plain list of sources behind one claim (read only).
+  readClaimSourceLedger: (...args) => require('./navigation/source-ledger.cjs').readClaimSourceLedger(...args),
+  renderSourceLedgerLines: (...args) => require('./navigation/source-ledger.cjs').renderLedgerLines(...args),
   findSurfaceableTensions: insights.findSurfaceableTensions,
   // Transitive support closure (Phase 270-10 -- MEMOP-07; RESEARCH.md 3.3
   //   candidate 2, the recursive-CTE upgrade of the single-hop
@@ -322,6 +325,7 @@ module.exports = {
   //   default, 'strict').
   resolveFocusSection: sectionGate.resolveFocusSection,
   evaluateFilingGate: sectionGate.evaluateFilingGate,
+  resolveFilingAnchor: sectionGate.resolveFilingAnchor,
   GATE_MODES: sectionGate.GATE_MODES,
   // Phase 353 Plan 02 Task 9: the section-ruling doctor module's
   // claims_without_anchor statement, read through this chokepoint so the

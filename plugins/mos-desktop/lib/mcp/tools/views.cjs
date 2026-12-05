@@ -139,6 +139,25 @@ function safeBasename(filename) {
 // CLI script, not a navigation-safe library this MCP tool should depend on.
 // Truncated to 300 chars (Canon Part 8 bound); '' when no usable line exists
 // -- never fabricated, an empty text is honest when the artifact has none.
+// QA-02 Q-05 (2026-12-03): a note that opens with metadata lines
+// ("Status: draft", "Date: ...", "**Owner:** ...") gave its FIRST metadata line
+// as the claim text, because only blank, heading, comment and blockquote lines
+// were skipped. Downstream readers (Eureka recall reads the node text as the
+// note title) then had "Status: draft" as a search phrase. A line is metadata
+// only when its key is one of these closed field names; "Key finding: ..." and
+// other prose with a colon stay prose. With no prose line left, the first "# "
+// heading is the text (the same heading extractTitle prefers), never a field.
+const METADATA_LINE_KEYS = new Set([
+  'status', 'state', 'date', 'updated', 'last updated', 'created', 'modified', 'author', 'authors',
+  'owner', 'owners', 'version', 'tags', 'tag', 'type', 'kind', 'stage', 'priority', 'category',
+  'source', 'sources', 'room', 'section', 'methodology', 'framework', 'prepared by', 'reviewer',
+  'reviewed by', 'id', 'artifact id', 'artifact_id', 'title', 'confidence', 'epistemic type',
+]);
+const METADATA_LINE_RE = /^(?:[-*+]\s+)?(?:\*\*|__)?\s*([A-Za-z][A-Za-z _]{0,24}?)\s*(?::\s*(?:\*\*|__)|(?:\*\*|__)\s*:|:)(?:\s|$)/;
+function isMetadataLine(trimmed) {
+  const m = METADATA_LINE_RE.exec(trimmed);
+  return !!m && METADATA_LINE_KEYS.has(m[1].trim().toLowerCase());
+}
 function firstArtifactBodyLine(content) {
   if (typeof content !== 'string' || content.length === 0) return '';
   let body = content;
@@ -147,15 +166,20 @@ function firstArtifactBodyLine(content) {
     if (end !== -1) body = content.slice(end + 4);
   }
   const lines = body.split(/\r?\n/);
+  let heading = '';
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    if (trimmed.startsWith('#')) continue;
+    if (trimmed.startsWith('#')) {
+      if (!heading && /^# \S/.test(trimmed)) heading = trimmed.slice(2).trim();
+      continue;
+    }
     if (trimmed.startsWith('<!--')) continue;
     if (trimmed.startsWith('>')) continue;
+    if (isMetadataLine(trimmed)) continue;
     return trimmed.length > 300 ? trimmed.slice(0, 300) : trimmed;
   }
-  return '';
+  return heading.length > 300 ? heading.slice(0, 300) : heading;
 }
 
 /**
@@ -203,6 +227,58 @@ function reviewContractRefusal(roomDir, content) {
   }
 }
 
+// QA-02 Q-12 (2026-12-03): the receipt said which links were written
+// (anchor_edge, canon_edge, reasoning_node.edges_written) but not WHERE they
+// point. A navigator saw links to a generic job anchor and to a shared
+// methodology node and could not tell whether anything left the room. Every
+// endpoint this filing writes is a node in this room's own room.db: evidence
+// ids are local room ids, jtbd:<job> is minted locally by jtbd-anchor.cjs, and
+// framework:<slug> is minted locally by framework-node.cjs (both state zero
+// network surface). No link of this filing reaches Theo, the Brain or another
+// room, so leaves_room is false by construction; the block names each link and
+// its target kind so the statement can be checked against the graph.
+/**
+ * withFilingAnchorNotice(anchorEdge, filingAnchor): QA-02 Q-22. Adds the anchor's job id and route when it
+ * came from the room goal job, and the plain notice and the declare step when the section has no declared job.
+ * Returns the same object shape with additive fields only; a null edge stays null.
+ */
+function withFilingAnchorNotice(anchorEdge, filingAnchor) {
+  if (!anchorEdge || typeof anchorEdge !== 'object' || !filingAnchor) return anchorEdge;
+  const out = Object.assign({}, anchorEdge);
+  if (filingAnchor.via === 'room_goal_job' && out.ok === true) {
+    out.via = 'room_goal_job';
+    out.job_id = filingAnchor.job_id;
+  }
+  if (typeof filingAnchor.plain === 'string' && out.reason !== 'no_filed_node') {
+    out.plain = filingAnchor.plain;
+    out.declare = filingAnchor.declare;
+  }
+  return out;
+}
+
+function describeFilingLinks(reasoningNode, anchorEdge, canonEdge, nodeId, anchorTarget, anchorNotice) {
+  const written = [];
+  const rn = reasoningNode && reasoningNode.ok === true ? reasoningNode : null;
+  const evidenceCount = rn && Number.isInteger(rn.edges_written) ? rn.edges_written - (rn.framework_edge ? 1 : 0) : 0;
+  if (evidenceCount > 0) {
+    written.push({ edge_type: 'SOURCED_FROM', target_kind: 'room_node', count: evidenceCount, stays_in_room: true });
+  }
+  if (anchorEdge && anchorEdge.ok === true && anchorTarget) {
+    written.push({ edge_type: 'SOURCED_FROM', target_kind: 'job_anchor', target_id: anchorTarget, stays_in_room: true, shared_name_only: true });
+  }
+  if (canonEdge && canonEdge.ok === true && typeof canonEdge.node_id === 'string') {
+    written.push({ edge_type: 'USES_FRAMEWORK', target_kind: 'methodology_framework', target_id: canonEdge.node_id, stays_in_room: true, shared_name_only: true });
+  }
+  const shared = written.filter(l => l.shared_name_only).map(l => (l.target_kind === 'job_anchor' ? 'the job anchor' : 'the methodology node'));
+  const plain = written.length === 0
+    ? 'This filing wrote no links. Nothing was sent outside this room.'
+    : 'Every link this filing wrote stays in this room\'s local graph.' +
+      (shared.length > 0 ? ' ' + shared.join(' and ').replace(/^t/, 'T') + (shared.length > 1 ? ' are local nodes that carry' : ' is a local node that carries') + ' only a shared name.' : '') +
+      ' Nothing was sent to Theo or to another room.';
+  const notice = (typeof anchorNotice === 'string' && anchorNotice.length > 0 && rn) ? anchorNotice + ' ' : '';
+  return { scope: 'room_local', leaves_room: false, source_id: rn ? nodeId : null, written, plain: notice + plain };
+}
+
 /**
  * fileArtifact -- write `content` to `<roomDir>/<section>/<filename>`,
  * injecting a stable artifact_id when the content carries frontmatter
@@ -222,6 +298,28 @@ function reviewContractRefusal(roomDir, content) {
  * @param {{section: string, filename: string, content: string,
  *   epistemicType?: string, evidenceNodeIds?: string[]}} params
  */
+// QA-02 Q-19 (QA-03 QA-20): a long text filed through a model can lose words. The receipt states the
+// character count, byte count and sha256 of the body this call received, so the caller can compare them with
+// its source (for example sha256sum on the source file). An expected sha256 that does not match is stated
+// plainly; the filing is not refused. The artifact_id stamp added to frontmatter after this check is not counted.
+function contentCheck(content, expectedSha256) {
+  const body = typeof content === 'string' ? content : '';
+  const sha256 = require('node:crypto').createHash('sha256').update(body, 'utf8').digest('hex');
+  const characters = Array.from(body).length;
+  const bytes = Buffer.byteLength(body, 'utf8');
+  const out = { characters, bytes, sha256, expected: 'not_given' };
+  const counts = 'Received ' + characters + ' characters (' + bytes + ' bytes), sha256 ' + sha256 + '.';
+  if (typeof expectedSha256 === 'string' && expectedSha256.length > 0) {
+    out.expected = expectedSha256.toLowerCase() === sha256 ? 'match' : 'mismatch';
+    out.plain = out.expected === 'match'
+      ? counts + ' It matches the expected sha256, so the filed body equals the source.'
+      : counts + ' It does not match the expected sha256 ' + expectedSha256 + ': the filed body differs from the source. Compare the two texts and file again.';
+  } else {
+    out.plain = counts + ' Compare this sha256 with the source to confirm nothing was dropped.';
+  }
+  return out;
+}
+
 function fileArtifact(db, roomDir, params) {
   const p = params || {};
   // 369.25 AN-01 (amendment 9): the room id the write resolution read from room.db; the anchor edge carries it.
@@ -264,7 +362,10 @@ function fileArtifact(db, roomDir, params) {
     servesJtbd = null;
   }
   const gateMode = 'flag';
-  const gateResult = navigation.evaluateFilingGate({ section: p.section || null, servesJtbd: servesJtbd, mode: gateMode });
+  const gateResult = navigation.evaluateFilingGate({ section: p.section || null, servesJtbd: servesJtbd, mode: gateMode, roomDir: roomDir });
+  // QA-02 Q-22: the job this filing anchors to (the section job, else the room goal job), and the plain notice
+  // with the one step to declare the section's own job when none is declared.
+  const filingAnchor = navigation.resolveFilingAnchor({ section: p.section || null, roomDir: roomDir, gateResult: gateResult });
   if (gateResult.verdict === 'mismatch' && gateMode === 'strict') {
     return {
       ok: false,
@@ -332,9 +433,12 @@ function fileArtifact(db, roomDir, params) {
   let canonHandle = null;
   let canonVia = null;
   let canonEdge = null;
+  let filedNodeId = null;
+  let anchorTarget = null;
   if (artifactId) {
     try {
       const nodeId = navigation.REASONING_NODE_ID('claim:artifact', artifactId);
+      filedNodeId = nodeId || null;
       if (nodeId) {
         const text = firstArtifactBodyLine(typeof p.content === 'string' ? p.content : '');
         const epistemicType = (typeof p.epistemicType === 'string' && p.epistemicType.length > 0)
@@ -364,13 +468,14 @@ function fileArtifact(db, roomDir, params) {
         // SECTION's own declared job, independent of match/mismatch): every
         // successful write into a resolved section anchors, regardless of
         // whether the write's own declared_job happened to match it.
-        if (reasoningNode && reasoningNode.ok === true && gateResult.section_job) {
+        if (reasoningNode && reasoningNode.ok === true && filingAnchor.job_id) {
           try {
-            const mintResult = navigation.mintJtbdAnchor(db, gateResult.section_job);
+            const mintResult = navigation.mintJtbdAnchor(db, filingAnchor.job_id);
             if (mintResult && mintResult.ok === true) {
+              anchorTarget = navigation.JTBD_ANCHOR_ID(filingAnchor.job_id);
               anchorEdge = navigation.writeEdge(db, {
                 source_id: nodeId,
-                target_id: navigation.JTBD_ANCHOR_ID(gateResult.section_job),
+                target_id: anchorTarget,
                 edge_type: 'SOURCED_FROM',
                 properties: roomIdForAnchor
                   ? { relation: 'sourced_from', origin: 'artifact_file', room_id: roomIdForAnchor }
@@ -419,10 +524,11 @@ function fileArtifact(db, roomDir, params) {
   if (anchorEdge === null) {
     if (!reasoningNode || reasoningNode.ok !== true) {
       anchorEdge = { ok: false, reason: 'no_filed_node' };
-    } else if (!gateResult.section_job) {
+    } else if (!filingAnchor.job_id) {
       anchorEdge = { ok: false, reason: 'section_job_unresolved', gate_reason: gateResult.reason || null };
     }
   }
+  anchorEdge = withFilingAnchorNotice(anchorEdge, filingAnchor);
 
   // Quick task 260903-i2x: artifact_file has ZERO deterministic callers
   // (grepped repo-wide by the T2 design pass, docs/2026-09-03-DESIGN-t2-
@@ -441,6 +547,8 @@ function fileArtifact(db, roomDir, params) {
     canon_handle: canonHandle,
     canon_via: canonVia,
     canon_edge: canonEdge,
+    links: describeFilingLinks(reasoningNode, anchorEdge, canonEdge, filedNodeId, anchorTarget, filingAnchor.plain),
+    content_check: contentCheck(p.content, p.expectedSha256),
   };
 }
 
@@ -553,9 +661,11 @@ function register(server, ctx) {
           .describe("Epistemic classification of the filed claim; defaults to 'conclusion' when absent. 'decision' is reserved for gate-produced nodes (gate_answer's approve branch) and should not be passed here."),
         evidence_node_ids: z.array(z.string().min(1)).max(64).optional()
           .describe('Opaque LOCAL room-graph node ids, provenance only. Canon Part 8 forbids Brain identifiers or room content.'),
+        expected_sha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional()
+          .describe('Optional sha256 of the source text; the receipt says if the filed body differs.'),
       }),
     },
-    async ({ section, filename, content, epistemic_type, evidence_node_ids }, extra) => {
+    async ({ section, filename, content, epistemic_type, evidence_node_ids, expected_sha256 }, extra) => {
       const refused = writePathRefusal(server, ctx, extra);
       if (refused) return refused;
       const sessionId = resolveEffectiveSessionId(undefined, extra);
@@ -584,6 +694,7 @@ function register(server, ctx) {
           epistemicType: epistemic_type,
           evidenceNodeIds: evidence_node_ids,
           roomId: writeRoom.room_id,
+          expectedSha256: expected_sha256,
         });
       } finally {
         navigation.closeRoomDbForCaller(db);
@@ -632,5 +743,5 @@ module.exports = {
   register,
   connectors,
   VIEW_REGISTRY,
-  _internal: { resolveSessionRoomDir, fileArtifact, compileView, safeBasename, indexFiledArtifact },
+  _internal: { resolveSessionRoomDir, fileArtifact, firstArtifactBodyLine, compileView, safeBasename, indexFiledArtifact },
 };

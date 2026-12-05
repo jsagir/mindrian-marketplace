@@ -69,6 +69,8 @@ const HOW_TO_SET_JOB = [
   'Then call gate_render with kind "strategy_goal", a header that names the job, approving ["rewrite-jtbd"], and options '
     + JSON.stringify([{ id: 'rewrite-jtbd', label: 'Set this job', preview: JSON.stringify({ jtbd: '<job id>' }) }, { id: 'defer', label: 'Not now' }]) + '.',
   'To set the problem type too, add "rung" to the preview JSON: UnDefined, IllDefined, WellDefined or Wicked.',
+  // QA-02 Q-23: the person's own words are kept beside the job id, so the room holds what the person said.
+  'Add "words" to the preview JSON with the goal as the person said it; the room keeps the words beside the job id.',
   'After the person answers the card, call gate_answer with the gate_id, chosen ["rewrite-jtbd"] and verdict "approve", or chosen ["defer"] and verdict "defer".',
   'The job is set only when the gate_answer reply has strategy_ratification.goal_written true.',
 ].join(' ');
@@ -82,6 +84,8 @@ const GOAL_JOB_STEPS = [
   'Call gate_render with kind "strategy_goal", a header that names the job, approving ["rewrite-jtbd"], and options '
     + JSON.stringify([{ id: 'rewrite-jtbd', label: 'Set this job', preview: JSON.stringify({ jtbd: '<job id>' }) }, { id: 'defer', label: 'Not now' }]) + '.',
   'To set the problem type too, add "rung" to the preview JSON: UnDefined, IllDefined, WellDefined or Wicked.',
+  // QA-02 Q-23: the person's own words are kept beside the job id, so the room holds what the person said.
+  'Add "words" to the preview JSON with the goal as the person said it; the room keeps the words beside the job id.',
   'After the person answers the card, call gate_answer with the gate_id, chosen ["rewrite-jtbd"] and verdict "approve", or chosen ["defer"] and verdict "defer".',
   'On a host that takes the answer in a dialog of its own, the gate closes with that answer, gate_answer replies unknown_gate and no job is set: say so to the person.',
   'When the person closes a dialog with no answer, gate_answer replies card_pending and no job is set: show the card again.',
@@ -116,7 +120,11 @@ function goalJobFor(roomDir) {
     // Phase 400.4 plan 08 (QA-F1): each offer carries its plain label and sentence; offer_ids keeps the bare ids.
     const offers = offerIds.map((id) => require('../../core/section-registry.cjs').jobOffer(id));
     if (sel && sel.origin === 'goal' && typeof sel.id === 'string' && sel.id.length > 0) {
-      return { state: 'set', id: sel.id, offers: offers, offer_ids: offerIds, how_to: GOAL_JOB_SET_HEAD + sel.id + GOAL_JOB_SET_TAIL + GOAL_JOB_STEPS_SHORT };
+      // QA-02 Q-23: the person's own words for the goal, when the gate stored them, are shown back.
+      const goal = require('../../hmi/jtbd-state.cjs').getGoal(roomDir);
+      const words = goal && goal.jtbd === sel.id && typeof goal.words === 'string' && goal.words.length > 0 ? goal.words : null;
+      const wordsLine = words ? '. In the person\'s words: "' + words + '"' : '';
+      return { state: 'set', id: sel.id, words: words, offers: offers, offer_ids: offerIds, how_to: GOAL_JOB_SET_HEAD + sel.id + wordsLine + GOAL_JOB_SET_TAIL + GOAL_JOB_STEPS_SHORT };
     }
     const stored = require('../../hmi/jtbd-state.cjs').getGoal(roomDir);
     const storedNoRank = !!(stored && typeof stored.jtbd === 'string' && stored.jtbd.length > 0);
@@ -359,6 +367,14 @@ function resolveNextMove(sessionId, roomDir, section, opts) {
   return out;
 }
 
+// QA-02 Q-26: the moves this room already made (skipped) and the main limiter on file, each omitted when absent.
+function roomFacts(m) {
+  const f = {};
+  if (m && Array.isArray(m.made_in_room) && m.made_in_room.length > 0) f.made_in_room = m.made_in_room;
+  if (m && m.main_limiter && typeof m.main_limiter === 'object') f.main_limiter = m.main_limiter;
+  return f;
+}
+
 function resolveNextMoveCore(sessionId, roomDir, section, opts) {
   const jobIds = opts && Array.isArray(opts.jobIds) ? opts.jobIds : [];
   const none = (reason, alternatives, differ) => ({
@@ -417,7 +433,7 @@ function resolveNextMoveCore(sessionId, roomDir, section, opts) {
           const methodJob = methodJobFor(rl.primary);
           return {
             next_move: Object.assign({ primary: rl.primary, alternatives: rl.alternatives, outcomes_differ: rl.outcomes_differ === true },
-              jobFields(rl), { room_level_source: rl.room_level_source }, methodJob ? { method_job: methodJob } : {}),
+              jobFields(rl), roomFacts(rl), { room_level_source: rl.room_level_source }, methodJob ? { method_job: methodJob } : {}),
             next_move_source: 'room_level',
             nest_source: 'goal_job_room_level',
             reason_detail: gj.reason_detail,
@@ -433,14 +449,14 @@ function resolveNextMoveCore(sessionId, roomDir, section, opts) {
     const nm = feyNextMove.nextMoveForSection(Object.assign({ roomDir: roomDir, sectionDir: sectionDir, surface: 'mcp' }, jobIds.length ? { jobIds: jobIds } : {}));
     if (!nm || !nm.primary) {
       const out = none('no_runnable_primary', nm && nm.alternatives, nm && nm.outcomes_differ);
-      Object.assign(out.next_move, jobFields(nm));
+      Object.assign(out.next_move, jobFields(nm), roomFacts(nm));
       if (nestSource) Object.assign(out, { nest_source: nestSource, nest_section: nest });
       return out;
     }
     // Phase 395-10: the job statement of the method behind the primary, shown beside the move. Omitted when none.
     const methodJob = methodJobFor(nm.primary);
     return Object.assign({
-      next_move: Object.assign({ primary: nm.primary, alternatives: nm.alternatives, outcomes_differ: nm.outcomes_differ }, jobFields(nm), methodJob ? { method_job: methodJob } : {}),
+      next_move: Object.assign({ primary: nm.primary, alternatives: nm.alternatives, outcomes_differ: nm.outcomes_differ }, jobFields(nm), roomFacts(nm), methodJob ? { method_job: methodJob } : {}),
       next_move_source: 'feyminto_face',
       section: nest,
     }, nestSource ? { nest_source: nestSource, nest_section: nest } : {});
@@ -830,6 +846,8 @@ module.exports = {
     detectClientCapabilities,
     // Phase 400 plan 08 (CY-03): exposed for tests/test-400-domain-suggest-next.cjs.
     causeEffectFor,
+    // QA-02 Q-26: exposed for tests/test-qa02-f-q26-moves-made.cjs.
+    resolveNextMove,
     // Phase 400.4 plan 09: exposed for tests/test-400.4-goal-job-nest.cjs.
     domainNoteFor,
     methodJobFor,

@@ -661,6 +661,18 @@ function textResponse(text, isError) {
  */
 const NO_WRITE_MARKER = '**filed: false**';
 
+// QA-02 Q-21: the methodology, analysis and intelligence commands that answer with buildContext (or with a
+// pointer to another tool) compute nothing on room notes and write no file. Their answer leads with this exact line,
+// so the reader knows before the method text that no result was produced. Pinned by
+// tests/test-qa02-q21-text-only.cjs.
+const TEXT_ONLY_LINE = 'Method text only, nothing computed: this answer is instructions and the room state, not a result. '
+  + 'No analysis ran on room notes and no file was written.';
+const SCIENTIFIC_ROADMAP_LINE = 'Method text plus a read-only entry check: the method part computes nothing; the entry proposal and the step status below were read from the room.';
+
+function textOnly(body) {
+  return TEXT_ONLY_LINE + '\n\n' + body;
+}
+
 // Quick 261127-bnd, F10: the orchestration `admin` command answers with this one line.
 // lib/mcp has no identity check, so the admin text never leaves through this server.
 // The enum and the description are unchanged on purpose (pinned fixtures).
@@ -1604,7 +1616,11 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
     },
     async ({ command, context, section }, extra) => {
       const roomDir = resolveToolRoomDir(extra, bootRoomDir, surface);
-      let response = buildContext(pluginRoot, roomDir, command, context);
+      // Q-21 follow-up: scientific-roadmap also returns a computed read-only entry
+      // proposal, so its first line says which part is method text and which ran.
+      let response = command === 'scientific-roadmap'
+        ? SCIENTIFIC_ROADMAP_LINE + '\n\n' + buildContext(pluginRoot, roomDir, command, context)
+        : textOnly(buildContext(pluginRoot, roomDir, command, context));
       // Phase 364 Plan 08 (Tri-Polar, NV-2): scientific-roadmap also returns the
       // read-only entry proposal and Theo's step status (entry check first).
       if (command === 'scientific-roadmap') {
@@ -1678,22 +1694,22 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
           : { command: nextTool };
         suggestedNext = formatSuggestedNext(routerGroup, nextArgs, `Pipeline step ${updatedState.chain_position + 2} of ${updatedState.chain.length} - run ${nextTool} next`);
       } else if (command === 'scenario-plan') {
-        suggestedNext = formatSuggestedNext('analysis', { command: 'root-cause' }, 'Scenarios mapped - identify root causes of key risks');
+        suggestedNext = formatSuggestedNext('analysis', { command: 'root-cause' }, 'Next step: identify root causes of the key risks');
       } else if (command === 'root-cause') {
-        suggestedNext = formatSuggestedNext('analysis', { command: 'causal-trace' }, 'Root causes identified - trace causal chains for deeper understanding');
+        suggestedNext = formatSuggestedNext('analysis', { command: 'causal-trace' }, 'Next step: trace the causal chains behind these causes');
       } else if (command === 'causal-extract') {
-        suggestedNext = formatSuggestedNext('analysis', { command: 'causal-trace' }, 'Causal factors extracted - trace their chain of influence');
+        suggestedNext = formatSuggestedNext('analysis', { command: 'causal-trace' }, 'Next step: trace the chain of influence of these factors');
       } else if (command === 'causal-trace') {
-        suggestedNext = formatSuggestedNext('analysis', { command: 'causal-predict' }, 'Causal chains traced - predict outcomes based on these chains');
+        suggestedNext = formatSuggestedNext('analysis', { command: 'causal-predict' }, 'Next step: predict outcomes from these chains');
       } else if (command === 'causal-predict') {
-        suggestedNext = formatSuggestedNext('room_state', { command: 'analyze' }, 'Predictions generated - analyze room to integrate causal intelligence');
+        suggestedNext = formatSuggestedNext('room_state', { command: 'analyze' }, 'Next step: analyze the room to fold in what you worked out');
       } else {
-        suggestedNext = formatSuggestedNext('room_state', { command: 'analyze' }, 'Analysis complete - check room for new intelligence patterns');
+        suggestedNext = formatSuggestedNext('room_state', { command: 'analyze' }, 'Next step: check the room for new patterns');
       }
       // Phase 366-16 (D-06): find-bottlenecks computes as the rs perspective now (research_run op perspective_recall).
-      const response = command === 'find-bottlenecks'
+      const response = textOnly(command === 'find-bottlenecks'
         ? '## Command: find-bottlenecks\n\n' + perspectivePointer('rs')
-        : buildContext(pluginRoot, roomDir, command, context);
+        : buildContext(pluginRoot, roomDir, command, context));
       return textResponse(response + pipelineCtx + suggestedNext);
     }
   );
@@ -1752,8 +1768,8 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
       }
       // Phase 366-16 (D-06): whitespace computes as the whitespace perspective now (research_run op perspective_recall).
       if (command === 'whitespace') {
-        return textResponse('## Command: whitespace\n\n' + perspectivePointer('whitespace')
-          + formatSuggestedNext('room_state', { command: 'analyze' }, 'Intelligence operation complete - analyze room for new patterns'));
+        return textResponse(textOnly('## Command: whitespace\n\n' + perspectivePointer('whitespace'))
+          + formatSuggestedNext('room_state', { command: 'analyze' }, 'Next step: analyze the room for new patterns'));
       }
       let assessmentExtra = '';
       if (command === 'grade' || command === 'deep-grade') {
@@ -1762,13 +1778,13 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
       }
       let suggestedNext;
       if (command === 'grade') {
-        suggestedNext = formatSuggestedNext('intelligence', { command: 'deep-grade' }, 'Quick grade done - run deep grade for detailed component feedback');
+        suggestedNext = formatSuggestedNext('intelligence', { command: 'deep-grade' }, 'Next step: run the deep grade for feedback on each component');
       } else if (command === 'deep-grade') {
-        suggestedNext = formatSuggestedNext('room_state', { command: 'analyze' }, 'Deep grade complete - analyze room to see grading impact on intelligence');
+        suggestedNext = formatSuggestedNext('room_state', { command: 'analyze' }, 'Next step: analyze the room to see what the grade changes');
       } else {
-        suggestedNext = formatSuggestedNext('room_state', { command: 'analyze' }, 'Intelligence operation complete - analyze room for new patterns');
+        suggestedNext = formatSuggestedNext('room_state', { command: 'analyze' }, 'Next step: analyze the room for new patterns');
       }
-      return textResponse(buildContext(pluginRoot, roomDir, command, context) + assessmentExtra + suggestedNext);
+      return textResponse(textOnly(buildContext(pluginRoot, roomDir, command, context)) + assessmentExtra + suggestedNext);
     }
   );
 
@@ -1781,11 +1797,12 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
   // hardcoding a second copy of the 6-member enum. Same require-once-per-
   // section precedent as line ~646 above (a different tool's own section).
   const meetingNavigation = require('../core/navigation.cjs');
+  const meetingNotice = require('./meeting-filing-notice.cjs');
   server.registerTool(
     'meeting',
     {
       title: 'Meeting',
-      description: 'Turn a raw meeting transcript into structured Data Room content. By default this tool writes nothing: it returns protocol and room context only, so call artifact_file to actually file what it hands back. On file-meeting, when you also supply knowledge_type and claim_text, it instead writes that one typed claim at review_status proposed through the same writeClaimNode primitive claim_write uses, then renders a gate_render confirmation card; call gate_answer with the returned gate_id to ratify it, since only a human approval promotes a claim to confirmed, and only when the room\'s verification floor is met; below it an approval files the claim as needs evidence and the card says why first. pipeline returns the meeting-intelligence pipeline reference and speakers returns the speaker-identification reference, both write nothing. The five-perspective subagent fan-out (Step 3a Dispatch) has no Agent tool or subagent registry to dispatch into on this surface, so it remains unavailable and unreachable here; for that fuller pipeline, use /mos:file-meeting on the CLI. Reach for this whenever the user pastes or points at a conversation: institutional knowledge lives in meetings rather than documents.',
+      description: 'File meeting claims, one at a time. This tool never files a whole transcript: each file-meeting call writes at most one claim; to keep a whole transcript, file it with artifact_file. Without knowledge_type and claim_text, file-meeting writes nothing and returns the filing protocol and room context. With both, it writes that one typed claim at review_status proposed (the writeClaimNode primitive claim_write uses) and renders a gate_render card; call gate_answer with its gate_id to ratify it. Only a human approval confirms a claim, and only when the room\'s verification floor is met; below it an approval files the claim as needs evidence and the card says why first. pipeline and speakers return references and write nothing. The five-perspective subagent fan-out is unavailable here; for that fuller pipeline use /mos:file-meeting on the CLI. Reach for this when the user pastes or points at a conversation.',
       inputSchema: z.object({
         command: z.enum(MEETING_COMMANDS)
           .describe('Meeting operation'),
@@ -1950,6 +1967,8 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
           const gateParts = [
             '## File Meeting: claim written, awaiting confirmation',
             'Claim node ' + writeResult.node_id + ' was written at review_status proposed through writeClaimNode; it is NOT confirmed.',
+            // QA-02 Q-18: say plainly that one claim, not the transcript, was filed.
+            meetingNotice.CLAIM_ONLY_LINE,
           ];
           if (typeof writeResult.previous_version === 'string') {
             gateParts.push('This is a new version of confirmed claim ' + writeResult.previous_version + '. That claim keeps its text and its confirmed status and is closed in time (valid_to, invalidated_at).');
@@ -1968,6 +1987,8 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
         const parts = [
           '## File Meeting (reference only, nothing written)',
           noWriteBanner('Nothing is written here; call artifact_file to actually file this content into the room.'),
+          // QA-02 Q-18: one claim per call, never a transcript; an undeclared meetings section gets the declare step.
+          ...meetingNotice.meetingReferenceNotice(roomDir),
         ];
         if (state) parts.push(`\n### Room State\n${state}`);
         if (meetingRef) {
@@ -2630,7 +2651,7 @@ const MCP_TOOL_CONNECTORS = [
   },
 ];
 
-module.exports = { registerRouterTools, ALL_TOOL_COMMANDS, MCP_TOOL_CONNECTORS, UNIMPLEMENTED_MUTATING_ORCHESTRATION };
+module.exports = { registerRouterTools, ALL_TOOL_COMMANDS, MCP_TOOL_CONNECTORS, UNIMPLEMENTED_MUTATING_ORCHESTRATION, TEXT_ONLY_LINE };
 
 // 87-05: Export validation primitives for unit tests
 // (kept out of the registerRouterTools surface area).

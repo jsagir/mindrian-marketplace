@@ -1341,7 +1341,11 @@ function formatEngineDecisionBlock(decision, routing, offerLine) {
   try {
     const sm = trace.selector_next_move;
     if (sm && typeof sm === 'object') {
-      if (typeof sm.command === 'string' && sm.command) {
+      // QA-02 Q-14: a hint shows only when it matches the person's stated purpose. The engine marks a move
+      // from a section guess that does not match the goal or the governing question as purpose_match false.
+      if (sm.purpose_match === false) {
+        // no line: an off-purpose hint is noise the model repeats to the navigator
+      } else if (typeof sm.command === 'string' && sm.command) {
         const cue = require(path.join(__dirname, '..', 'lib', 'statusline', 'next-move-cache.cjs'));
         const phrase = cue.shortJobPhrase(sm.command, sm.job_when);
         lines.push('next_move: ' + sm.command + (phrase ? ' | ' + phrase : ''));
@@ -1571,6 +1575,21 @@ function resolveCrossRoomTargetSlug(roomContext, currentRoomName) {
 //                  display-name; the key is OMITTED entirely when neither resolves.
 // The {framework} slot is deliberately NOT set here (Part 8: the egress-audited
 // slot stays owned by dial-label-composer's auditFrameworkSlot chokepoint).
+// QA-02 Q-14: the {topic} slot is a short handle, not a paragraph. The top
+// node is often the room purpose claim (a full sentence), which made each dial
+// row restate the purpose. Clip to DIAL_TOPIC_MAX chars on a word boundary,
+// drop a trailing period, and mark the cut with three ASCII dots.
+const DIAL_TOPIC_MAX = 60;
+function clipDialTopic(topic) {
+  if (typeof topic !== 'string') return topic;
+  let t = topic.replace(/\s+/g, ' ').trim();
+  if (t.length <= DIAL_TOPIC_MAX) return t.replace(/[.]+$/, '');
+  t = t.slice(0, DIAL_TOPIC_MAX - 3);
+  const sp = t.lastIndexOf(' ');
+  if (sp > 20) t = t.slice(0, sp);
+  return t.replace(/[\s,;:.]+$/, '') + '...';
+}
+
 function buildDialSlotContext(roomContext, roomDir) {
   try {
     const slots = {};
@@ -1590,7 +1609,7 @@ function buildDialSlotContext(roomContext, roomDir) {
         ? rc.relevantNodes[0] : null;
       const cortexNode = (Array.isArray(rc.cortexNodes) && rc.cortexNodes.length > 0)
         ? rc.cortexNodes[0] : null;
-      const topic = pickNodeDisplayName(topNode) || pickNodeDisplayName(cortexNode);
+      const topic = clipDialTopic(pickNodeDisplayName(topNode) || pickNodeDisplayName(cortexNode));
       if (typeof topic === 'string' && topic.length > 0) slots.topic = topic;
     }
     // B1: cross_room's {room_name} is a genuinely different, relevant room -- never
@@ -1848,8 +1867,14 @@ function renderEngineDecisionWithDial(decision, routing, offerLine, ctx) {
           suppressedReachIds: composed.suppressedReachIds,
         });
 
+        // QA-02 Q-14: this render is injected into the model's context every
+        // turn. hideConfidence drops the percent column (the model repeated the
+        // scores to the navigator; Canon Part 12), and dedupe keeps the topic to
+        // one row and skips rows with a label already shown.
         const rendered = presenter.renderDial(reachList, {
           slotContext: slotContext,
+          hideConfidence: true,
+          dedupe: true,
         });
         if (rendered && typeof rendered.text === 'string' && rendered.text.length > 0) {
           // 150.5-02 (DIAL-ATOM-01): thread the AskUserQuestion contract through
