@@ -34,6 +34,9 @@ const pipelineState = require('./pipeline-state.cjs');
 // Phase 354-05 (SYS-01, CTX-SYMLINK): the one realpath-containment helper
 // every room read/write site now inherits through safeResolveSection below.
 const { assertRealpathContained } = require('../core/room-path-containment.cjs');
+// Quick 261211-m7q (D14): the meeting tool claim branch uses the same write-path gate as claim_write.
+const { isWritePathEnabled, writePathOffHint } = require('./mcp-first-flag.cjs');
+const { readClientIdentity } = require('./surface-detect.cjs');
 // Phase 205-01 item 0b: the surface fence MUST hold on the MCP router surface
 // (Desktop/Cowork), not only the CLI, or the fence leaks. The router runs every
 // offered next-command through filterToNavigator at the suggest chokepoint.
@@ -1846,6 +1849,19 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
         // fixture assertion -- falls straight through to the byte-identical
         // reference-only response below.
         if (knowledge_type && claim_text) {
+          // Quick 261211-m7q (D14, PD-1): the same write-path gate and refusal payload as claim_write
+          // (lib/mcp/tools/claim.cjs), first, before the session check and before room.db opens. Where this
+          // tool may write a claim, artifact_file may file its transcript, so the remedy below can be followed.
+          {
+            const clientVersion = readClientIdentity(server, extra).clientVersion;
+            if (!isWritePathEnabled({ surface: surface, clientVersion: clientVersion })) {
+              return textResponse(JSON.stringify({
+                ok: false,
+                reason: 'write_path_disabled',
+                hint: writePathOffHint({ surface: surface, clientVersion: clientVersion }),
+              }), true);
+            }
+          }
           const gateRender = require('./gate-render.cjs');
           const gateLedger = require('./gate-ledger.cjs');
           const sessionId = resolveEffectiveSessionId(undefined, extra);
@@ -1874,23 +1890,19 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
             // <meeting_id>#t<NNNN> (plus #c<NN> for a second claim in one
             // turn). Without them sourceSegment stays unset and the writer
             // keys on the claim text.
-            let segmentKey;
-            if (typeof meeting_id === 'string' && meeting_id.length > 0 && Number.isInteger(segment)) {
-              segmentKey = meeting_id + '#t' + String(segment).padStart(4, '0');
-              if (Number.isInteger(claim_index)) segmentKey += '#c' + String(claim_index).padStart(2, '0');
-            }
-            const meetingProps = {};
-            if (typeof meeting_id === 'string' && meeting_id.length > 0) meetingProps.meeting_id = meeting_id;
-            if (typeof meeting_date === 'string' && meeting_date.length > 0) meetingProps.meeting_date = meeting_date;
-            writeResult = meetingNavigation.writeClaimNode(db, {
-              knowledge_type: knowledge_type,
+            // Quick 261211-m7q: the key and the options come from the one shared builder
+            // (typed-claim.cjs meetingClaimParams), which the CLI meeting claims command also uses. With the
+            // meeting key and inferSource, a re-file from another session updates the same claim (D15).
+            writeResult = meetingNavigation.writeClaimNode(db, meetingNavigation.meetingClaimParams({
+              knowledgeType: knowledge_type,
               text: claim_text,
               sessionId: sessionId,
-              sourceSegment: segmentKey,
-              sourceSpeaker: typeof speaker === 'string' ? speaker : undefined,
-              eventTime: meeting_date,
-              extraProps: meetingProps,
-            });
+              meetingId: meeting_id,
+              segment: segment,
+              claimIndex: claim_index,
+              speaker: speaker,
+              meetingDate: meeting_date,
+            }));
           } catch (e) {
             // Claim-writer integrity: a busy write lock is a typed, retryable refusal, never an untyped throw.
             // No user value rides the refusal. Any other error is rethrown. The finally still closes the handle.
@@ -1967,9 +1979,20 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
           const gateParts = [
             '## File Meeting: claim written, awaiting confirmation',
             'Claim node ' + writeResult.node_id + ' was written at review_status proposed through writeClaimNode; it is NOT confirmed.',
-            // QA-02 Q-18: say plainly that one claim, not the transcript, was filed.
-            meetingNotice.CLAIM_ONLY_LINE,
+            // QA-02 Q-18: say plainly that one claim, not the transcript, was filed. Quick 261211-n4v (N1): the line
+            // follows the provenance (a meeting_artifact link says the claim links to the filed transcript).
+            meetingNotice.claimLine(writeResult.provenance),
           ];
+          // Quick 261211-j90: say where the claim came from, or why no provenance link was written.
+          {
+            const prov = writeResult.provenance;
+            if (prov && prov.status === 'linked') {
+              const dangling = meetingNavigation.provenancePlain(prov, { meetingDate: meeting_date });
+              gateParts.push('Provenance: SOURCED_FROM ' + prov.target_id + ' (' + prov.via + ').' + (dangling ? ' ' + dangling : ''));
+            } else if (prov && prov.status === 'none') {
+              gateParts.push('Provenance: none (' + prov.reason + '). ' + (meetingNavigation.provenancePlain(prov, { meetingDate: meeting_date }) || ''));
+            }
+          }
           if (typeof writeResult.previous_version === 'string') {
             gateParts.push('This is a new version of confirmed claim ' + writeResult.previous_version + '. That claim keeps its text and its confirmed status and is closed in time (valid_to, invalidated_at).');
           }

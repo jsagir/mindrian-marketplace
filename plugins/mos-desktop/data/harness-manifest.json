@@ -7,20 +7,20 @@
     {
       "role": "posture",
       "path": "data/command-registry.json",
-      "digest": "55d08d03486a26dc052d4f2f3ac18ce68db18cac17e905c29992fab47c629fde",
-      "source_count": 113
+      "digest": "40ef548b1756f0d41bd7b2bd83e9252f1ed3c01c8d49f08fbd11a14d1909291b",
+      "source_count": 114
     },
     {
       "role": "wiring",
       "path": "data/connector-registry.json",
-      "digest": "0bb6f34868d797ce8823b4a9a884b770f62bd4eda1381ab1548911e29386809b",
-      "source_count": 244
+      "digest": "5493e3f1941a9f2ccf6b2bed39b7505c0467fe3054a506919dc4af02c83892d3",
+      "source_count": 245
     },
     {
       "role": "ranked_next_reach",
       "path": "data/brain-orchestration-projection.json",
-      "digest": "14944e3c18ed296767d3b629a575bf77b3702521ce44e76fdee8bffeb90e4ad1",
-      "source_count": 395
+      "digest": "1e0fc180d631a17181413e2478e1f90d3a9c6e5ac2e27b606deac47ca8159ec8",
+      "source_count": 399
     }
   ],
   "runtime_surfaces": [

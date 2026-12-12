@@ -258,6 +258,18 @@ module.exports = {
   writeClaimNode: typedClaim.writeClaimNode,
   KNOWLEDGE_TYPES: typedClaim.KNOWLEDGE_TYPES,
   CLAIM_NODE_ID: typedClaim.CLAIM_NODE_ID,
+  // Quick 261211-j90: one plain sentence per provenance outcome, shared by claim_write and the meeting tool.
+  provenancePlain: typedClaim.provenancePlain,
+  // Quick 261211-k2m: the source resolver and the one provenance edge writer, for the claim provenance repair.
+  resolveClaimSource: typedClaim.resolveClaimSource,
+  writeProvenanceEdge: typedClaim.writeProvenanceEdge,
+  // Quick 261211-m7q: the meeting claim key and the one param builder shared by the MCP meeting tool and the
+  // CLI meeting claims command; the meeting id rule and the meeting artifact candidates for the views filer.
+  MEETING_ID_RE: typedClaim.MEETING_ID_RE,
+  MEETING_KEY_RE: typedClaim.MEETING_KEY_RE,
+  meetingClaimKey: typedClaim.meetingClaimKey,
+  meetingClaimParams: typedClaim.meetingClaimParams,
+  meetingArtifactCandidates: typedClaim.meetingArtifactCandidates,
 
   // Reasoning-node writer (quick task 260903-i2x -- T2's node-writing half of
   //   the ratified MOS Reasoning Constitution v3.1.0; additive re-export so
@@ -699,6 +711,26 @@ module.exports = {
   //   pure reads over a caller-owned handle.
   readEntityRevision: roomProjection.readEntityRevision,
   readGateAnswerAnchor: roomProjection.readGateAnswerAnchor,
+  // Phase 407 T4: the commit door's event-type-filtered read of its own rows (design 4.3).
+  readDoorEvent: roomProjection.readDoorEvent,
+  // Phase 407 (T6): the commit door core, lib/core/navigation/decision-audit.cjs
+  //   (lazy, so the module loads only when called: hook cold start; Canon Part 8 and Part 9).
+  openCommitDraft: (...args) => require('./navigation/decision-audit.cjs').openCommitDraft(...args),
+  fileAuditRecord: (...args) => require('./navigation/decision-audit.cjs').fileAuditRecord(...args),
+  findingsToDraw: (...args) => require('./navigation/decision-audit.cjs').findingsToDraw(...args),
+  recordFindingGates: (...args) => require('./navigation/decision-audit.cjs').recordFindingGates(...args),
+  prepareCommitDraw: (...args) => require('./navigation/decision-audit.cjs').prepareCommitDraw(...args),
+  commitReadiness: (...args) => require('./navigation/decision-audit.cjs').commitReadiness(...args),
+  readFindingAnswers: (...args) => require('./navigation/decision-audit.cjs').readFindingAnswers(...args),
+  listCommitments: (...args) => require('./navigation/decision-audit.cjs').listCommitments(...args),
+  readCommitment: (...args) => require('./navigation/decision-audit.cjs').readCommitment(...args),
+  isLicensedCommitment: (...args) => require('./navigation/decision-audit.cjs').isLicensedCommitment(...args),
+  readDecisionDraft: (...args) => require('./navigation/decision-audit.cjs').readDraft(...args),
+  // Phase 407 plan 04: one node row read for the commit card header (the about node text).
+  readDoorNodeRow: (...args) => require('./navigation/decision-audit.cjs').readNodeRow(...args),
+  decisionAuditConstants: () => require('./navigation/decision-audit.cjs').CONSTANTS,
+  // Phase 407 plan 06: the commit transition, run inside the gate_answer transaction (design 4.2 item 3).
+  applyCommit: (...args) => require('./navigation/decision-audit.cjs').applyCommit(...args),
   // Phase 369 plan 33 (SHELL369-12, GREC369-05): the durable gate records. A gate
   //   minted for a room-bound session leaves a gate_raised memory_event in that
   //   room (lib/mcp/gate-raised.cjs); these readers list the open ones and read

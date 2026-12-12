@@ -58,6 +58,8 @@ const { z } = require('zod');
 
 const navigation = require('../../core/navigation.cjs');
 const { computeArtifactId, injectArtifactId } = require('../../core/artifact-id.cjs');
+// Quick 261211-j90: the Artifact node id indexArtifact mints; reused, never re-derived.
+const { getArtifactId } = require('../../core/content-artifacts.cjs');
 const { SECTION_RE, safeResolveSection } = require('../tool-router.cjs')._test;
 const { resolveEffectiveSessionId } = require('../../core/session-binding.cjs');
 const { isWritePathEnabled, writePathOffHint } = require('../mcp-first-flag.cjs');
@@ -129,6 +131,21 @@ function safeBasename(filename) {
   const base = path.basename(String(filename || ''));
   if (base === '' || base === '.' || base === '..') return null;
   return base;
+}
+
+// Quick 261211-m7q (D13): the meetings folder form <meeting_id>/<leaf>. Exactly one folder and one leaf, the
+// folder matching MEETING_ID_RE (it starts with a letter or a digit, so never '.' or '..'), no backslash
+// anywhere, and a leaf that safeBasename returns unchanged. Returns { folder, leaf } or null.
+function meetingFolderForm(filename) {
+  const s = String(filename || '');
+  if (s.indexOf('\\') !== -1) return null;
+  const parts = s.split('/');
+  if (parts.length !== 2) return null;
+  const folder = parts[0];
+  const leaf = parts[1];
+  if (!navigation.MEETING_ID_RE.test(folder)) return null;
+  if (leaf.length === 0 || safeBasename(leaf) !== leaf) return null;
+  return { folder: folder, leaf: leaf };
 }
 
 // Quick task 260903-i2x (T2 node-writing half) -- extraction, not invention.
@@ -263,6 +280,10 @@ function describeFilingLinks(reasoningNode, anchorEdge, canonEdge, nodeId, ancho
   if (evidenceCount > 0) {
     written.push({ edge_type: 'SOURCED_FROM', target_kind: 'room_node', count: evidenceCount, stays_in_room: true });
   }
+  // Quick 261211-j90: the claim node's link to its own filed Artifact node, a node of this room.
+  if (rn && rn.provenance && rn.provenance.status === 'linked' && typeof rn.provenance.target_id === 'string') {
+    written.push({ edge_type: 'SOURCED_FROM', target_kind: 'room_node', role: 'filed_artifact', target_id: rn.provenance.target_id, stays_in_room: true });
+  }
   if (anchorEdge && anchorEdge.ok === true && anchorTarget) {
     written.push({ edge_type: 'SOURCED_FROM', target_kind: 'job_anchor', target_id: anchorTarget, stays_in_room: true, shared_name_only: true });
   }
@@ -338,7 +359,26 @@ function fileArtifact(db, roomDir, params) {
     }
     return { ok: false, reason: 'section_traversal', section: p.section || null };
   }
-  const base = safeBasename(p.filename);
+  // Quick 261211-m7q (D13, PD-3): one meeting has one file and one node on both surfaces. In section meetings
+  // a filename with a folder is accepted only as <meeting_id>/<leaf> (meetingFolderForm), the CLI archive layout
+  // meetings/<id>/transcript.md; any other folder form refuses before any byte, event or node. Every other
+  // section keeps the safeBasename rule exactly.
+  let base;
+  let artifactIdSection = p.section || '_root';
+  let meetingForm = null;
+  if (p.section === 'meetings' && /[\\/]/.test(String(p.filename || ''))) {
+    const form = meetingFolderForm(p.filename);
+    meetingForm = form;
+    if (!form) {
+      return { ok: false, reason: 'invalid_filename' };
+    }
+    scopeDir = path.join(scopeDir, form.folder);
+    base = form.leaf;
+    // The injectArtifactId rule (lib/core/artifact-id.cjs): the folder that holds the file names the section.
+    artifactIdSection = form.folder;
+  } else {
+    base = safeBasename(p.filename);
+  }
   if (!base) {
     return { ok: false, reason: 'invalid_filename' };
   }
@@ -382,7 +422,26 @@ function fileArtifact(db, roomDir, params) {
   // write ever touches disk.
   assertRealpathContained(roomDir, scopeDir, 'section ' + (p.section || null));
   const filePath = path.join(scopeDir, filename);
-  writeFileContained(roomDir, filePath, typeof p.content === 'string' ? p.content : '');
+  // Quick 261211-n4v (N3): a meeting transcript (meetings/<meeting_id>/transcript) is dated before the write by the
+  // one shared stamp (the CLI gate rule). Root cause: this line wrote p.content as received, so a transcript with no
+  // date frontmatter gave an undated meeting node. The received body still feeds every check below.
+  let writeContent = typeof p.content === 'string' ? p.content : '';
+  let meetingDateDetail = null;
+  if (meetingForm && (meetingForm.leaf === 'transcript' || meetingForm.leaf === 'transcript.md')) {
+    let stamp;
+    try {
+      stamp = require('../../core/meeting-filing.cjs').stampMeetingTranscriptDate(writeContent, meetingForm.folder, {
+        artifactId: computeArtifactId(roomDir, artifactIdSection, base, new Date().toISOString().slice(0, 10)),
+      });
+    } catch (_e) {
+      stamp = { content: writeContent, stamped: false, meeting_date: null, source: 'none', reason: 'stamp_failed' };
+    }
+    writeContent = stamp.content;
+    meetingDateDetail = { meeting_date: stamp.meeting_date || 'none', source: stamp.source, stamped: stamp.stamped };
+    if (stamp.reason) meetingDateDetail.reason = stamp.reason;
+    if (stamp.time_zone) { meetingDateDetail.time_zone = stamp.time_zone; meetingDateDetail.time_zone_note = stamp.time_zone_note; }
+  }
+  writeFileContained(roomDir, filePath, writeContent);
 
   let artifactId = null;
   try {
@@ -396,7 +455,7 @@ function fileArtifact(db, roomDir, params) {
     // stable id anyway so the caller always gets one back, without mutating
     // a file that carries no frontmatter block.
     try {
-      artifactId = computeArtifactId(roomDir, p.section || '_root', base, new Date().toISOString().slice(0, 10));
+      artifactId = computeArtifactId(roomDir, artifactIdSection, base, new Date().toISOString().slice(0, 10));
     } catch (_e) {
       artifactId = null;
     }
@@ -451,6 +510,9 @@ function fileArtifact(db, roomDir, params) {
         // below, and links it with a USES_FRAMEWORK edge on a hit only.
         // No confirmNode promotion on this path -- artifact_file is not
         // gate-gated, so the node stays 'proposed' (DC-4).
+        // Quick 261211-j90: the claim node links SOURCED_FROM to its own Artifact node (the id the index
+        // writes below, in indexFiledArtifact), in the same write unit as the claim node.
+        const artifactNodeId = getArtifactId(filePath, roomDir);
         reasoningNode = navigation.writeReasoningNode(db, {
           nodeId: nodeId,
           nodeType: 'claim',
@@ -461,6 +523,7 @@ function fileArtifact(db, roomDir, params) {
           evidenceNodeIds: p.evidenceNodeIds,
           framework: null,
           origin: 'artifact_file',
+          provenanceNodeId: (typeof artifactNodeId === 'string' && artifactNodeId.length > 0 && artifactNodeId.length <= 300) ? artifactNodeId : undefined,
         });
         // Canon Part 9 floor: bookkeeping never blocks a write. A failed
         // mint or edge never touches reasoningNode.ok; the write already
@@ -537,7 +600,7 @@ function fileArtifact(db, roomDir, params) {
   // skill-prompt convention shipped in quick 260903-h58 is actually
   // exercised at runtime. That empty default is the design's own "never
   // fabricate" floor, NOT a bug to chase.
-  return {
+  const filed = {
     ok: true,
     file_path: path.relative(roomDir, filePath),
     artifact_id: artifactId,
@@ -550,6 +613,13 @@ function fileArtifact(db, roomDir, params) {
     links: describeFilingLinks(reasoningNode, anchorEdge, canonEdge, filedNodeId, anchorTarget, filingAnchor.plain),
     content_check: contentCheck(p.content, p.expectedSha256),
   };
+  // N3: only the meetings transcript form carries the date keys; afterIndex reads the node date back.
+  if (meetingDateDetail) {
+    filed.meeting_date = meetingDateDetail.meeting_date;
+    delete meetingDateDetail.meeting_date;
+    filed.meeting_date_detail = meetingDateDetail;
+  }
+  return filed;
 }
 
 // -----------------------------------------------------------------------
@@ -704,6 +774,8 @@ function register(server, ctx) {
       // removes or rewrites the filed file; top-level ok stays true.
       if (result && result.ok === true) {
         result.graph_index = await indexFiledArtifact(roomDir, path.join(roomDir, result.file_path));
+        // Quick 261211-n4v (N4, N3): re-check the receipt against the graph after the index, read-only.
+        require('../artifact-file-after-index.cjs').afterIndex(roomDir, result);
         const reasoningFailed = !!result.reasoning_node && typeof result.reasoning_node === 'object' && result.reasoning_node.ok === false;
         if (result.graph_index.ok !== true || reasoningFailed) result.partial = true;
       }
@@ -743,5 +815,8 @@ module.exports = {
   register,
   connectors,
   VIEW_REGISTRY,
+  // Phase 408 plan 07 (CTO-17): the opportunity pyramid file step reuses these two writers by name.
+  fileArtifact,
+  indexFiledArtifact,
   _internal: { resolveSessionRoomDir, fileArtifact, firstArtifactBodyLine, compileView, safeBasename, indexFiledArtifact },
 };

@@ -409,6 +409,12 @@
       }
     },
     {
+      "id": "command:/mos:commit",
+      "kind": "command",
+      "methodology_tier": "mindrian-operation",
+      "name": "/mos:commit"
+    },
+    {
       "id": "command:/mos:compare-ventures",
       "kind": "command",
       "methodology_tier": "mindrian-operation",
@@ -2827,6 +2833,12 @@
       "name": "client-discovery-interview"
     },
     {
+      "id": "skill:commit",
+      "kind": "skill",
+      "methodology_tier": "mindrian-operation",
+      "name": "commit"
+    },
+    {
       "id": "skill:compare-ventures",
       "kind": "skill",
       "methodology_tier": "mindrian-operation",
@@ -3529,6 +3541,12 @@
       "name": "competitor-watch-fetcher"
     },
     {
+      "id": "agent:decision-auditor",
+      "kind": "agent",
+      "methodology_tier": "mindrian-operation",
+      "name": "decision-auditor"
+    },
+    {
       "id": "agent:dominant-design-researcher",
       "kind": "agent",
       "methodology_tier": "mindrian-operation",
@@ -3644,6 +3662,12 @@
       "kind": "agent",
       "methodology_tier": "mindrian-operation",
       "name": "meeting-perspective-extractor"
+    },
+    {
+      "id": "agent:opportunity-pyramid-reasoner",
+      "kind": "agent",
+      "methodology_tier": "mindrian-operation",
+      "name": "opportunity-pyramid-reasoner"
     },
     {
       "id": "agent:opportunity-scanner",

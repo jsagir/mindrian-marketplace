@@ -43,6 +43,14 @@
 // same disjoint-file module contract as lib/mcp/tools/room.cjs and
 // lib/mcp/tools/graph.cjs (198-04) -- never requires those modules or
 // lib/mcp/tool-router.cjs at module-load time.
+//
+// Phase 407 (T7, T8): the commit door tool commit_decision (ops open, file_audit,
+// draw_findings, draw_commit, list). Every door rule lives in
+// lib/core/navigation/decision-audit.cjs, reached through navigation.cjs; this file
+// is glue only. Door cards (finding, reason and commit cards) are minted with
+// elicitation off, so no card is consumed inline without ratification. gate_render
+// refuses a caller-supplied kind commit or commit_reason (commit_door_only), and a
+// mirror of a commit card keeps the override_mode of its source.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -174,6 +182,26 @@ function _floorPromoteClaim(db, roomDir, subjectId, fromStatus, answeredVia) {
   };
 }
 
+// Phase 408 (design 7.1, OR-1 "Bank them, close doors"): a candidate saved by the
+// opportunity mode, or any opportunity not yet qualified, is never confirmed by a
+// general card; the commit door holds the same set (decision-audit.cjs
+// QUALIFIED_OPPORTUNITY_LIFECYCLES).
+const OPPORTUNITY_CONFIRM_LIFECYCLES = Object.freeze(['qualified', 'explored', 'promoted']);
+
+// Phase 408 (door 1): true when an opportunity row's properties hold a lifecycle in
+// OPPORTUNITY_CONFIRM_LIFECYCLES. A parse failure, a value that is not a plain object
+// and a missing lifecycle all count as not qualified.
+function _opportunityQualified(propertiesText) {
+  let props = null;
+  try {
+    props = JSON.parse(propertiesText);
+  } catch (_e) {
+    return false;
+  }
+  if (!props || typeof props !== 'object' || Array.isArray(props)) return false;
+  return OPPORTUNITY_CONFIRM_LIFECYCLES.indexOf(props.lifecycle) !== -1;
+}
+
 // -----------------------------------------------------------------------
 // SYS-08 (Phase 354-02) -- the seam this function closes: the meeting tool's
 // public contract (lib/mcp/tool-router.cjs:1563, :1653, "approve ...
@@ -238,6 +266,23 @@ function _promoteCardSubject(db, roomDir, live, answeredVia) {
   if (row.type !== 'claim' && row.type !== 'opportunity') {
     return { subject_node_id: subjectId, subject_confirmed: false, subject_skip_reason: 'subject_not_claim' };
   }
+  // Phase 408 (door 1, OR-1, CTO-20): an opportunity is confirmed only at lifecycle
+  // qualified, explored or promoted; a candidate, parked, retired, missing or
+  // unreadable lifecycle stays proposed. Claim rows are not touched by this check.
+  // Plan 408-09: the properties are read here, in an added query, so the Phase 355
+  // row query above stays byte-identical (tests/test-400-domain-gate.cjs G8: a gate.cjs
+  // change deletes no line). A failed read counts as not qualified.
+  if (row.type === 'opportunity') {
+    let oppRow = null;
+    try {
+      oppRow = db.prepare('SELECT properties FROM nodes WHERE id = ?').get(subjectId);
+    } catch (_e) {
+      oppRow = null;
+    }
+    if (!_opportunityQualified(oppRow ? oppRow.properties : null)) {
+      return { subject_node_id: subjectId, subject_confirmed: false, subject_skip_reason: 'opportunity_not_qualified' };
+    }
+  }
   // Phase 365 (D-01, D-04, D-06, D-07, D-20, D-21, D-22): the approval floor.
   // A CLAIM subject (never an opportunity, D-21) in proposed or needs_evidence
   // goes through _floorPromoteClaim, which checks the room's verification floor
@@ -247,6 +292,7 @@ function _promoteCardSubject(db, roomDir, live, answeredVia) {
   // byte-unchanged (Canon Part 9, tests/test-365-baseline.cjs). Every other
   // status keeps the subject_not_proposed return below; every opportunity path
   // is byte-identical to Phase 355.
+  // Phase 408: the door 1 check above is the one addition on the opportunity path.
   if (row.type === 'claim' && (row.review_status === 'proposed' || row.review_status === 'needs_evidence')) {
     return _floorPromoteClaim(db, roomDir, subjectId, row.review_status, answeredVia);
   }
@@ -297,6 +343,9 @@ function _maybeLogGateOutcome(db, live, verdict) {
     props = {};
   }
   if (typeof props.verification !== 'string' || props.verification.length === 0) return;
+  // Phase 408 (CTO-31): an approve on an unqualified opportunity confirmed nothing
+  // (door 1), so it is not logged. A reject is still logged (rejection is data).
+  if (verdict === 'approve' && !_opportunityQualified(subjectRow.properties)) return;
   if (process.env.MINDRIAN_DISABLE_MEMORY_EVENT === '1') return;
   try {
     navigation.logMemoryEvent(db, 'cross_connection_gate_outcome', {
@@ -748,6 +797,8 @@ function _answerWithoutLiveGate(gateId, chosen, verdict, sessionId, ctx) {
 // -----------------------------------------------------------------------
 function _applyRatification(db, roomDir, live, answer) {
   const applied = { logResult: null, reasoningNode: null, strategyRatification: null, pendingGoal: null };
+  // Phase 407 plan 06: set only by the commit branch below (an approved kind commit card).
+  applied.commitment = null;
   // Phase 400 plan 08 (CY-03): set only for a cause_effect_domain card; every other kind leaves it null.
   applied.causeEffectRatification = null;
   applied.logResult = navigation.logMemoryEvent(db, 'mcp_client_event_logged', {
@@ -843,6 +894,26 @@ function _applyRatification(db, roomDir, live, answer) {
         );
         return !!(confirmResult && confirmResult.ok === true);
       }, () => false);
+
+      // Phase 407 (design 4.2 item 3; review finding 1): the commit branch. It runs
+      // OUTSIDE _softStep and throws on any failure, like the decision-node write
+      // above, so a fault rolls the whole answer back (persistence_failed, nothing
+      // written, the gate still answerable). It confirms the draft and writes the
+      // commit-transaction props, the REJECTED_BECAUSE edges and the override event.
+      if (_isCommitCard(live)) {
+        const draftPrefix = navigation.decisionAuditConstants().DRAFT_PREFIX;
+        const draftId = (live.card && typeof live.card.subjectNodeId === 'string') ? live.card.subjectNodeId : '';
+        if (!draftId.startsWith(draftPrefix) || draftId.length === draftPrefix.length) {
+          throw new Error('the commit card has no door draft subject');
+        }
+        applied.commitment = navigation.applyCommit(db, roomDir, {
+          commitId: draftId.slice(draftPrefix.length),
+          overrideMode: live.override_mode === true,
+          decisionNodeId: writeResult.node_id,
+          answeredVia: answer.answered_via,
+          confirmReason: answerRoute.confirmReason('commit door approve', answer.answered_via),
+        });
+      }
       let reasoningNode = Object.assign({}, writeResult, { confirmed: confirmed });
 
       // SYS-08 (Phase 354-02) -- ADDITIVE ONLY, own soft step so a
@@ -986,6 +1057,77 @@ class StaleSubject extends Error {
   }
 }
 
+// Phase 407 (design 4.2 item 2): thrown inside the transaction before the first write
+// when the commit door's readiness fails; it rolls the empty transaction back and is
+// mapped after the rollback; the gate is not released.
+class CommitRefused extends Error {
+  constructor(reason) {
+    super('gate_answer stopped: ' + reason);
+    this.name = 'CommitRefused';
+    this.reason = reason;
+  }
+}
+
+// Phase 407 (design 4.2): a kind commit card, minted only by commit_decision draw_commit
+// (gate_render refuses the kind with commit_door_only), or a mirror of one.
+function _isCommitCard(live) {
+  return !!live && live.kind === navigation.decisionAuditConstants().CARD_KIND_COMMIT;
+}
+
+// The commit door's readiness for this card on one handle: null when ready, else the
+// refusal code. A subject that is not a door draft id cannot be committed (audit_required).
+// There is no flag, setting or environment variable that skips this check (Q5).
+function _commitCheck(handle, live) {
+  const subjectId = (live && live.card && typeof live.card.subjectNodeId === 'string') ? live.card.subjectNodeId : '';
+  const prefix = navigation.decisionAuditConstants().DRAFT_PREFIX;
+  const commitId = subjectId.startsWith(prefix) ? subjectId.slice(prefix.length) : '';
+  if (commitId.length === 0) return 'audit_required';
+  const ready = navigation.commitReadiness(handle, commitId, { overrideMode: live.override_mode === true });
+  if (ready && ready.ok === true) return null;
+  return (ready && typeof ready.reason === 'string' && ready.reason.length > 0) ? ready.reason : 'audit_required';
+}
+
+// The pre-transaction check on a read-only handle (opened and closed like
+// _changedSinceMintAt). An open or read failure fails closed: audit_required.
+function _commitCheckAt(roomDir, live) {
+  let ro = null;
+  try {
+    ro = navigation.openRoomDbReadOnlyForCaller(roomDir);
+    if (!ro) return 'audit_required';
+    return _commitCheck(ro, live);
+  } catch (_e) {
+    return 'audit_required';
+  } finally {
+    if (ro) {
+      try { navigation.closeRoomDbForCaller(ro); } catch (_e) { /* best effort */ }
+    }
+  }
+}
+
+// One plain-English line per refusal code: what is missing and what to do next.
+const COMMIT_REFUSAL_MESSAGES = Object.freeze({
+  audit_required: 'This commitment has no filed audit, so nothing was written. Run the decision auditor on the audit_request from commit_decision draw_commit, file it with file_audit, or draw the commit card again with override no_audit.',
+  audit_run_unknown: 'The audit on this draft does not match a stored audit request, so nothing was written. Call commit_decision draw_commit to get a fresh audit request.',
+  audit_packet_mismatch: 'The filed audit was made for a different packet than the one requested, so nothing was written. Call commit_decision draw_commit to get a fresh audit request.',
+  audit_incomplete: 'The filed audit is incomplete, so nothing was written. Call commit_decision draw_commit to get a fresh audit request and file a complete record.',
+  audit_stale: 'The draft or the thing it is about changed after the audit, so nothing was written. Call commit_decision draw_commit: it issues a fresh audit request.',
+  audit_attempts_exhausted: 'The draft changed after its second audit, so nothing was written. Only commit_decision draw_commit with override no_audit remains.',
+  audit_unanswered: 'A finding of the audit has no answer yet, so nothing was written. Answer the open finding cards first: call commit_decision draw_findings, then draw the commit card again.',
+  commit_confirmed_elsewhere: 'This draft was confirmed outside the commit door, so it can never become a commitment and nothing was written. Call commit_decision open again: it starts a new draft.',
+  about_node_not_qualified: 'This draft is about an opportunity that is still a candidate, so nothing was written. Qualify the opportunity first, then open a new draft.',
+});
+
+function _commitRefusedResponse(gateId, reason) {
+  const message = COMMIT_REFUSAL_MESSAGES[reason]
+    || 'The commit door refused this approve, so nothing was written. Call commit_decision draw_commit to see what is missing.';
+  let next = 'commit_decision draw_commit';
+  if (reason === 'audit_unanswered') next = 'commit_decision draw_findings';
+  else if (reason === 'audit_attempts_exhausted') next = 'commit_decision draw_commit with override no_audit';
+  else if (reason === 'commit_confirmed_elsewhere') next = 'commit_decision open';
+  else if (reason === 'about_node_not_qualified') next = 'qualify the opportunity';
+  return textResponse({ ok: false, reason: reason, gate_id: gateId, message: message, next: next }, true);
+}
+
 function _answerInTx(db, roomDir, live, answer) {
   const own = navigation.readGateAnswerAnchor(db, answer.gate_id);
   if (own && own.found === true) throw new GateStopped('answered_elsewhere', own, null);
@@ -1007,6 +1149,12 @@ function _answerInTx(db, roomDir, live, answer) {
   if (answer.verdict === 'approve') {
     const changedId = _changedSinceMint(db, live);
     if (changedId) throw new StaleSubject(changedId);
+    // Phase 407 (design 4.2 item 2): the authoritative commit door check, on this
+    // transaction's own handle, before the first write.
+    if (_isCommitCard(live)) {
+      const reason = _commitCheck(db, live);
+      if (reason) throw new CommitRefused(reason);
+    }
   }
   const applied = _applyRatification(db, roomDir, live, answer);
   if (sourceId) {
@@ -1218,6 +1366,8 @@ function _prepareMirror(mirrorOf, gateId, options, sessionId, ctx) {
   if (Array.isArray(input.approving)) extra.approving = input.approving;
   if (input.framework) extra.mirrorFramework = input.framework;
   if (typeof input.expires_at === 'number') extra.mirrorExpiresAt = input.expires_at;
+  // Phase 407 (T8): a mirror of an override commit card keeps the override mode.
+  if (input.override_mode === true) extra.override_mode = true;
   return { input: input, extra: extra };
 }
 
@@ -1361,6 +1511,286 @@ async function _answerEurekaOptin(live, answer, sessionId) {
   }
 }
 
+// -----------------------------------------------------------------------
+// Phase 407 (T7): the commit door. Glue only: every rule is in the door core
+// (lib/core/navigation/decision-audit.cjs) behind navigation.cjs.
+// -----------------------------------------------------------------------
+const DOOR_RUN_ID_RE = /^dar_[0-9a-f]{16}$/;
+const DOOR_COMMIT_ID_RE = /^cmt_[0-9a-f]{16}$/;
+
+function _cut(text, max) {
+  const s = (typeof text === 'string') ? text.replace(/\s+/g, ' ').trim() : '';
+  return s.length > max ? s.slice(0, max - 3) + '...' : s;
+}
+
+function _doorBadInput(argument, message) {
+  return textResponse({ ok: false, reason: 'bad_input', argument: argument, message: message }, true);
+}
+
+/**
+ * Mint one door card. input: {header, kind, shape, options, approving, subject_node_id,
+ * evidence_node_ids, bookkeeping_evidence_ids}. Elicitation is always off (design 4.1
+ * "Elicitation"; the mirror and WR-07 precedent): no door card is consumed inline.
+ * A door card carries no verification-floor notice and no floor approve label (live run
+ * fix, 2026-12-11): the floor notice speaks about confirming a claim, but the subject of
+ * a finding card is an auditor finding (stored as a claim node), and its approve means
+ * "accept as a condition" of the commitment. The notice and its label "Approve, mark as
+ * needs evidence" replaced the door's own label. gate_render general cards keep the floor
+ * notice unchanged. shape is the Shape-F id the door declares in commands/commit.md
+ * (F.9 per finding item, F.0 for the commit card); the card rung writes it on the
+ * contract instead of the F.8 id of the envelope it reuses.
+ * bookkeeping_evidence_ids are evidence nodes whose revision is not recorded for the
+ * stale check: the door itself writes finding_gates on the draft after this mint, a
+ * door-written prop that is not a change of what the card asks about.
+ * Returns {refusal} or {gate_id, renderer, rendered, card}.
+ */
+async function _drawDoorCard(server, ctx, sessionId, input, ledgerExtra) {
+  if (gateLedger.liveCountFor(sessionId) >= MAX_OPEN_GATES_PER_SESSION) {
+    return { refusal: {
+      ok: false,
+      reason: 'too_many_open_gates',
+      message: 'This session already holds ' + MAX_OPEN_GATES_PER_SESSION + ' open gates, so no new card was drawn. Answer or let the open ones expire first.',
+    } };
+  }
+  const capabilities = Object.assign({}, detectClientCapabilities(server, ctx), { elicitation: false });
+  const card = {
+    gate_id: undefined,
+    header: input.header,
+    kind: input.kind,
+    ambiguous: false,
+    selectMode: 'single',
+    options: input.options,
+    subject_node_id: input.subject_node_id,
+    evidence_node_ids: input.evidence_node_ids,
+  };
+  const renderCtx = { capabilities: capabilities, sessionId: sessionId, contractShape: input.shape };
+  let result;
+  try {
+    result = await gateRender.renderGate(card, renderCtx);
+  } catch (e) {
+    return { refusal: { ok: false, reason: 'render_failed', detail: String((e && e.message) || e) } };
+  }
+  if (!result || result.suppressed) {
+    return { refusal: { ok: false, reason: 'render_failed', detail: 'the card was suppressed' } };
+  }
+  const mintExtra = _mintContext(sessionId, ctx, result.card.subjectNodeId, result.card.evidenceNodeIds);
+  if (Array.isArray(input.bookkeeping_evidence_ids)) {
+    for (const id of input.bookkeeping_evidence_ids) delete mintExtra.evidenceRevisions[id];
+  }
+  mintExtra.approving = input.approving.slice();
+  mintExtra.renderer = gateRender.ledgerRenderer(result, renderCtx);
+  Object.assign(mintExtra, (ledgerExtra && typeof ledgerExtra === 'object') ? ledgerExtra : {});
+  if (_mintLiveGate(result.card.gate_id, result.card, sessionId, mintExtra) === false) {
+    return { refusal: { ok: false, reason: 'gate_id_in_use', gate_id: result.card.gate_id } };
+  }
+  return { gate_id: result.card.gate_id, renderer: result.renderer, rendered: result.rendered, card: result.card };
+}
+
+// Resolve the write room and open the store; calls fn(db, roomDir) and closes the store.
+function _withDoorWriteDb(sessionId, ctx, fn) {
+  const writeRoom = resolveMcpWriteRoom({ sessionId: sessionId, ctx: ctx });
+  if (!writeRoom.ok) return { refusal: writeRoom.refusal };
+  let db = null;
+  try {
+    db = navigation.openRoomDbForCaller(writeRoom.dir);
+    if (!db) return { refusal: { ok: false, reason: 'lookup_failed', message: 'The room could not be opened.' } };
+    return { value: fn(db, writeRoom.dir), roomDir: writeRoom.dir };
+  } finally {
+    if (db) {
+      try { navigation.closeRoomDbForCaller(db); } catch (_e) { /* best effort */ }
+    }
+  }
+}
+
+function _doorRespond(out) {
+  if (out.refusal) return textResponse(out.refusal, true);
+  const v = out.value;
+  return textResponse(v, !(v && v.ok === true));
+}
+
+function _doorOpen(args, sessionId, ctx) {
+  if (typeof args.about_node_id !== 'string' || args.about_node_id.length === 0) return _doorBadInput('about_node_id', 'open needs about_node_id, the existing node the commitment is about.');
+  if (typeof args.commit_verb !== 'string' || args.commit_verb.length === 0) return _doorBadInput('commit_verb', 'open needs commit_verb: pursue, adopt or recommend.');
+  if (typeof args.statement !== 'string' || args.statement.length === 0) return _doorBadInput('statement', 'open needs statement, the commitment in one sentence.');
+  return _doorRespond(_withDoorWriteDb(sessionId, ctx, (db, roomDir) => navigation.openCommitDraft(db, roomDir, {
+    aboutNodeId: args.about_node_id,
+    commitVerb: args.commit_verb,
+    statement: args.statement,
+  })));
+}
+
+function _doorFileAudit(args, sessionId, ctx) {
+  if (typeof args.run_id !== 'string' || !DOOR_RUN_ID_RE.test(args.run_id)) return _doorBadInput('run_id', 'file_audit needs run_id, the dar_ id of the audit_request.');
+  if (!args.record || typeof args.record !== 'object' || Array.isArray(args.record)) return _doorBadInput('record', 'file_audit needs record, the auditor\'s JSON record.');
+  return _doorRespond(_withDoorWriteDb(sessionId, ctx, (db) => {
+    const res = navigation.fileAuditRecord(db, { runId: args.run_id, record: args.record });
+    if (res && res.ok === true && Array.isArray(res.body_finding_ids)) res.body_finding_count = res.body_finding_ids.length;
+    return res;
+  }));
+}
+
+async function _doorDrawFindings(server, args, sessionId, ctx) {
+  if (typeof args.commit_id !== 'string' || !DOOR_COMMIT_ID_RE.test(args.commit_id)) return _doorBadInput('commit_id', 'draw_findings needs commit_id, the cmt_ id from open.');
+  const commitId = args.commit_id;
+  const planned = _withDoorWriteDb(sessionId, ctx, (db) => {
+    const draft = navigation.readDecisionDraft(db, commitId);
+    if (!draft) return { ok: false, reason: 'commit_unknown' };
+    const runId = draft.properties.current_run_id;
+    if (typeof runId !== 'string' || runId.length === 0) return { ok: false, reason: 'audit_required', message: 'No audit is filed for this commitment yet. Run the audit from open, file it with file_audit, then draw the findings.' };
+    return { ok: true, draft_id: draft.id, entries: navigation.findingsToDraw(db, commitId, gateLedger.isGateLive) };
+  });
+  if (planned.refusal || !planned.value || planned.value.ok !== true) return _doorRespond(planned);
+  const draftId = planned.value.draft_id;
+  const cards = [];
+  const minted = [];
+  for (const entry of planned.value.entries) {
+    const text = (typeof entry.text === 'string') ? entry.text : entry.finding_id;
+    const input = entry.role === 'reason'
+      ? {
+        header: 'Why reject this finding? ' + _cut(text, 160),
+        kind: navigation.decisionAuditConstants().CARD_KIND_REASON,
+        shape: 'F.9',
+        options: [
+          { id: 'reject_not_true', label: 'Not true' },
+          { id: 'reject_not_material', label: 'Not material' },
+          { id: 'reject_already_answered', label: 'Already answered' },
+        ],
+        approving: ['reject_not_true', 'reject_not_material', 'reject_already_answered'],
+      }
+      : {
+        header: _cut(text, 200),
+        kind: 'general',
+        shape: 'F.9',
+        options: [
+          { id: 'approve', label: 'Accept as a condition' },
+          { id: 'reject', label: 'Reject' },
+          { id: 'defer', label: 'Defer, leave open' },
+        ],
+        approving: ['approve'],
+      };
+    input.subject_node_id = entry.finding_id;
+    input.evidence_node_ids = [draftId];
+    input.bookkeeping_evidence_ids = [draftId];
+    const drawn = await _drawDoorCard(server, ctx, sessionId, input, null);
+    if (drawn.refusal) {
+      if (minted.length > 0) break;
+      return textResponse(drawn.refusal, true);
+    }
+    minted.push({ finding_id: entry.finding_id, role: entry.role, gate_id: drawn.gate_id });
+    cards.push({ finding_id: entry.finding_id, role: entry.role, gate_id: drawn.gate_id, renderer: drawn.renderer, rendered: drawn.rendered, card: drawn.card });
+  }
+  const recorded = _withDoorWriteDb(sessionId, ctx, (db) => {
+    if (minted.length > 0) navigation.recordFindingGates(db, commitId, minted);
+    const answers = navigation.readFindingAnswers(db, commitId);
+    return Object.keys(answers).filter((k) => answers[k].status === 'pending' || answers[k].status === 'reason_pending');
+  });
+  if (recorded.refusal) return textResponse(recorded.refusal, true);
+  return textResponse({ ok: true, commit_id: commitId, cards: cards, pending: recorded.value });
+}
+
+function _nodeTextOf(row) {
+  const p = (row && row.properties && typeof row.properties === 'object') ? row.properties : {};
+  for (const k of ['text', 'title', 'name', 'statement']) {
+    if (typeof p[k] === 'string' && p[k].length > 0) return p[k];
+  }
+  return row ? row.id : '';
+}
+
+async function _doorDrawCommit(server, args, sessionId, ctx) {
+  if (typeof args.commit_id !== 'string' || !DOOR_COMMIT_ID_RE.test(args.commit_id)) return _doorBadInput('commit_id', 'draw_commit needs commit_id, the cmt_ id from open.');
+  if (args.override !== undefined && args.override !== 'no_audit') return _doorBadInput('override', 'override takes only no_audit.');
+  const overrideMode = args.override === 'no_audit';
+  const commitId = args.commit_id;
+  const planned = _withDoorWriteDb(sessionId, ctx, (db, roomDir) => {
+    const res = navigation.prepareCommitDraw(db, roomDir, commitId, { overrideMode: overrideMode });
+    if (!res || res.ok !== true) return res;
+    const draft = navigation.readDecisionDraft(db, commitId);
+    const about = navigation.readDoorNodeRow(db, res.about_node_id);
+    return Object.assign({}, res, {
+      commit_verb: draft ? draft.properties.commit_verb : null,
+      about_text: _nodeTextOf(about) || res.about_node_id,
+    });
+  });
+  if (planned.refusal) return textResponse(planned.refusal, true);
+  const ready = planned.value;
+  if (!ready || ready.ok !== true) {
+    const out = Object.assign({}, ready);
+    if (out.reason === 'audit_unanswered') out.next = 'draw_findings';
+    if (out.reason === 'audit_attempts_exhausted') out.next = 'draw_commit with override no_audit';
+    return textResponse(out, true);
+  }
+  const what = _cut(String(ready.commit_verb || '') + ' ' + ready.about_text, 120);
+  const evidence = [ready.about_node_id];
+  if (!overrideMode && typeof ready.run_id === 'string' && ready.run_id.length > 0) {
+    evidence.push(navigation.decisionAuditConstants().AUDIT_PREFIX + ready.run_id);
+  }
+  const drawn = await _drawDoorCard(server, ctx, sessionId, {
+    header: (overrideMode ? 'Record this commitment without an audit (override no_audit): ' : 'Record this commitment: ') + what,
+    kind: navigation.decisionAuditConstants().CARD_KIND_COMMIT,
+    shape: 'F.0',
+    options: [
+      { id: 'approve', label: 'Approve' },
+      { id: 'reject', label: 'Reject' },
+      { id: 'defer', label: 'Defer' },
+    ],
+    approving: ['approve'],
+    subject_node_id: ready.draft_id,
+    evidence_node_ids: evidence,
+  }, overrideMode ? { override_mode: true } : null);
+  if (drawn.refusal) return textResponse(drawn.refusal, true);
+  return textResponse({
+    ok: true,
+    commit_id: commitId,
+    override_mode: overrideMode,
+    gate_id: drawn.gate_id,
+    renderer: drawn.renderer,
+    rendered: drawn.rendered,
+    card: drawn.card,
+    approving: ['approve'],
+  });
+}
+
+function _doorList(sessionId, ctx) {
+  let hit = null;
+  try {
+    hit = resolveMcpSessionRoom({ sessionId: sessionId, ctx: ctx, noFloor: true });
+  } catch (_e) {
+    hit = null;
+  }
+  if (!hit || typeof hit.dir !== 'string' || hit.source === 'reg.active' || hit.source === 'none') {
+    return textResponse({
+      ok: false,
+      reason: 'room_unbound',
+      message: 'No room is bound to this session, so there are no commitments to list. Call room_list, then room_bind, and try again.',
+    }, true);
+  }
+  let ro = null;
+  try {
+    ro = navigation.openRoomDbReadOnlyForCaller(hit.dir);
+    if (!ro) return textResponse({ ok: false, reason: 'lookup_failed', message: 'The room could not be opened.' }, true);
+    const commitments = navigation.listCommitments(ro);
+    const room = (typeof hit.slug === 'string' && hit.slug.length > 0) ? hit.slug : null;
+    return textResponse({ ok: true, room: room, commitments: commitments, count: commitments.length });
+  } catch (e) {
+    return textResponse({ ok: false, reason: 'lookup_failed', message: String((e && e.message) || e).slice(0, 120) }, true);
+  } finally {
+    if (ro) {
+      try { navigation.closeRoomDbForCaller(ro); } catch (_e) { /* best effort */ }
+    }
+  }
+}
+
+const COMMIT_DECISION_DESCRIPTION = 'The one door to record a commitment (pursue, adopt or recommend) in the bound room. '
+  + 'op open writes a proposed draft about one existing node and returns an audit_request with dispatch requires_host_dispatch true: '
+  + 'the host dispatches the decision-auditor agent; the server never runs the audit. '
+  + 'op file_audit stores the auditor JSON record (run_id, record). '
+  + 'op draw_findings draws one card per body finding (approve, reject, defer; a reject gets a reason card). '
+  + 'op draw_commit checks readiness and draws the commit card; answer it with gate_answer. '
+  + 'override no_audit draws it without an audit and is recorded. '
+  + 'op list returns recorded commitments for exports. '
+  + 'Refusals: bad_input, room_unbound, commit_unknown, audit_required, audit_run_unknown, audit_packet_mismatch, '
+  + 'audit_incomplete, audit_stale, audit_unanswered, audit_attempts_exhausted, commit_confirmed_elsewhere, too_many_open_gates.';
+
 function register(server, ctx) {
   gateApp.registerGateApp(server);
   server.registerTool(
@@ -1448,6 +1878,15 @@ function register(server, ctx) {
     },
     async ({ gate_id, mirror_of, header, kind, ambiguous, select_mode, options, subject_node_id, evidence_node_ids, approving }, extra) => {
       const sessionId = resolveEffectiveSessionId(undefined, extra);
+      // Phase 407 (T8, design 4.8): a commit or commit reason card is drawn only by the
+      // commit door. Only the caller's own kind is tested, so a mirror of a real door
+      // card (its kind comes from the room's record) is not refused.
+      if (mirror_of === undefined) {
+        const doorKinds = navigation.decisionAuditConstants();
+        if (kind === doorKinds.CARD_KIND_COMMIT || kind === doorKinds.CARD_KIND_REASON) {
+          return textResponse({ ok: false, reason: 'commit_door_only', message: 'A commit card is drawn only by the commit door. Use the commit_decision tool.' }, true);
+        }
+      }
       // Phase 369 plan 36: a mirror draws its card from the room's record of the
       // source gate, never from the caller (the caller's options only have to repeat
       // the recorded ids).
@@ -1525,6 +1964,10 @@ function register(server, ctx) {
       // An inline elicitation answer consumes the gate in this call, so no ratification runs and no domain
       // is stored; the card goes to the next rung instead.
       if (kind === causeEffectCard.CARD_KIND) capabilities = Object.assign({}, capabilities, { elicitation: false });
+      // Phase 408 (CTO-32): an opportunity filing card (gate id prefix opp-pyramid-) is answered only
+      // through gate_answer. An inline elicitation answer consumes the gate in this call and writes no
+      // answer row, so the filing script would find no receipt; the card goes to the next rung instead.
+      if (typeof gate_id === 'string' && gate_id.startsWith('opp-pyramid-')) capabilities = Object.assign({}, capabilities, { elicitation: false });
       const card = { gate_id: gate_id, header: header, kind: kind, ambiguous: ambiguous, selectMode: select_mode, options: options, subject_node_id: subject_node_id, evidence_node_ids: evidence_node_ids };
       const renderCtx = { capabilities: capabilities, sessionId: sessionId };
       if (capabilities.elicitation && server && server.server && typeof server.server.elicitInput === 'function') {
@@ -1803,6 +2246,14 @@ function register(server, ctx) {
         if (changedId && !_answeredInRoom(roomDir, gate_id, live)) {
           return _staleResponse(gate_id, live, changedId);
         }
+        // Phase 407 (design 4.2 item 1): the commit door's pre-transaction check, with
+        // the same answered-elsewhere guard as the stale block so a replay is not masked.
+        if (_isCommitCard(live)) {
+          const refused = _commitCheckAt(roomDir, live);
+          if (refused && !_answeredInRoom(roomDir, gate_id, live)) {
+            return _commitRefusedResponse(gate_id, refused);
+          }
+        }
       }
 
       const db = navigation.openRoomDbForCaller(roomDir);
@@ -1847,6 +2298,9 @@ function register(server, ctx) {
         if (e instanceof StaleSubject) {
           return _staleResponse(gate_id, live, e.changedId);
         }
+        if (e instanceof CommitRefused) {
+          return _commitRefusedResponse(gate_id, e.reason);
+        }
         return textResponse({
           ok: false,
           reason: 'persistence_failed',
@@ -1874,6 +2328,10 @@ function register(server, ctx) {
       };
       if (answer.verdict === 'approve') {
         response.reasoning_node = applied.reasoningNode;
+      }
+      // Phase 407 plan 06: only an approved kind commit card adds this key.
+      if (applied.commitment !== null && applied.commitment !== undefined) {
+        response.commitment = applied.commitment;
       }
       if (applied.strategyRatification !== null) {
         // Plan 369-38 (WR-01): the goal file is written only now, after COMMIT and
@@ -1915,6 +2373,47 @@ function register(server, ctx) {
       }
 
       return textResponse(response);
+    }
+  );
+
+  // Phase 407 (T7): the commit door. Its cards render like gate_render cards, so it
+  // carries the same _meta.
+  server.registerTool(
+    'commit_decision',
+    {
+      title: 'Commit Decision',
+      _meta: gateApp.TOOL_META,
+      description: COMMIT_DECISION_DESCRIPTION,
+      inputSchema: z.object({
+        op: z.enum(['open', 'file_audit', 'draw_findings', 'draw_commit', 'list'])
+          .describe('The step of the door to run.'),
+        about_node_id: z.string().min(1).max(200).optional()
+          .describe('open: the existing room node the commitment is about.'),
+        commit_verb: z.enum(['pursue', 'adopt', 'recommend']).optional()
+          .describe('open: the kind of commitment.'),
+        statement: z.string().min(1).max(2000).optional()
+          .describe('open: the commitment in one sentence.'),
+        run_id: z.string().regex(/^dar_[0-9a-f]{16}$/).optional()
+          .describe('file_audit: the run id of the audit_request.'),
+        record: z.record(z.any()).optional()
+          .describe('file_audit: the auditor JSON record.'),
+        commit_id: z.string().regex(/^cmt_[0-9a-f]{16}$/).optional()
+          .describe('draw_findings, draw_commit: the commit id from open.'),
+        override: z.enum(['no_audit']).optional()
+          .describe('draw_commit: draw the card without an audit; recorded.'),
+      }),
+    },
+    async (args, extra) => {
+      const sessionId = resolveEffectiveSessionId(undefined, extra);
+      const a = (args && typeof args === 'object') ? args : {};
+      switch (a.op) {
+        case 'open': return _doorOpen(a, sessionId, ctx);
+        case 'file_audit': return _doorFileAudit(a, sessionId, ctx);
+        case 'draw_findings': return _doorDrawFindings(server, a, sessionId, ctx);
+        case 'draw_commit': return _doorDrawCommit(server, a, sessionId, ctx);
+        case 'list': return _doorList(sessionId, ctx);
+        default: return _doorBadInput('op', 'op must be open, file_audit, draw_findings, draw_commit or list.');
+      }
     }
   );
 }
@@ -1989,6 +2488,15 @@ const connectors = [
     layer: 'harness',
     layer_why: 'Ratifies a gate decision and writes a typed decision node with provenance edges through the gate ledger; a gate-ledger tool.',
   },
+  {
+    tool: 'commit_decision',
+    surface: 'commit_decision',
+    connector: 'mcp-tool',
+    hitl_shape: 'F.0',
+    hitl_why: 'The commit door draws the F.0 commit card and the F.9 per-item finding cards; a commitment is recorded only by the navigator\'s approve through gate_answer.',
+    layer: 'harness',
+    layer_why: 'A gate-ledger tool that mints the door cards and writes the draft and the audit record through navigation.cjs (Part 9).',
+  },
 ];
 
 module.exports = {
@@ -2005,5 +2513,7 @@ module.exports = {
     _mintContext: _mintContext,
     _onGateMinted: _onGateMinted,
     _onGateTaken: _onGateTaken,
+    _drawDoorCard: _drawDoorCard,
+    OPPORTUNITY_CONFIRM_LIFECYCLES: OPPORTUNITY_CONFIRM_LIFECYCLES,
   },
 };

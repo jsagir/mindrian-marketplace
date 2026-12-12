@@ -18,15 +18,19 @@ Two named exclusions bypass the node chokepoint entirely, cited at `node-insert.
 
 ## What a claim's provenance is
 
-The provenance edge is `SOURCED_FROM` (`edges.cjs:854`; design commentary at `edges.cjs:818-847`).
+The provenance edge is `SOURCED_FROM` (`edges.cjs:854`; design commentary at `edges.cjs:818-847`). Quick 261211-j90 (handoff item 4, "claims born unconnected") gave both claim writers a provenance link.
 
-Its only writer is `reasoning-write.cjs:185`, which has produced zero rows in any room because both callers supply an empty evidence list and the writer refuses to fabricate one (`reasoning-write.cjs:163-165`, the never-fabricate-provenance floor).
+`typed-claim.cjs:391` `writeClaimNode` writes one `SOURCED_FROM` edge in its own write unit when a source is named (`sourceNodeId`) or, only with `inferSource`, found by `resolveClaimSource`: a source-segment node id, a meeting artifact (`meetings/<id>/transcript`, `meetings/<id>`, `meetings/<id>/summary`), or one 12-character artifact id. An edge failure rolls the node back; every result carries `provenance`, linked or none with a typed reason. `claim_write` and the `meeting` tool opt in.
 
-The dominant claim producer is a different function, `typed-claim.cjs:121` `writeClaimNode`, which writes a node and zero edges.
+`reasoning-write.cjs:259` writes the filed-artifact link when `provenanceNodeId` is given: `artifact_file` links its `claim:artifact:<id>` node to its own Artifact node in one write unit. The subject and evidence edges keep the never-fabricate floor: an empty evidence list writes no edge.
 
-The second anchor named in the design, a memory-event provenance edge, has no writer, no edge type and zero instances (`memory-events.cjs:764-777` writes no edge).
+An explicit source may point at a node not yet filed (the legal dangling endpoint below; the reply says `target_found` false). An inferred source must exist as a node row. Callers that do not opt in (close-loop, room birth, edge-writer, graph derivation, grade grant and the scripts) still write no provenance edge.
 
-Four claim-producing paths exist and only one of them anchors, and changing that is Phase 273 territory, not this directory's. See `docs/343-ROOM-GRAPH-CENSUS-DECISIONS.md` section 5 for the file-by-file blast radius if that fix is ever taken on.
+Quick 261211-k2m closed the CLI gap: `/mos:file-meeting` names the meeting and indexes its transcript at Step 2b, then writes each claim with the meeting tool's options, so its claims link at birth too. `writeProvenanceEdge` in `typed-claim.cjs` is the one provenance edge writer (properties relation, origin, via).
+
+Quick 261211-m7q: a meeting key (`<meeting_id>#t<NNNN>[#c<NN>]`) filed again from any session updates the same claim: `writeClaimNode` with `inferSource` and that key shape reuses the earliest base row of the key, and a new node still takes the session prefix. The `meeting` tool claim write obeys the same write-path gate as `claim_write` (`isWritePathEnabled`) and builds its params with `meetingClaimParams`.
+
+Existing rooms are repaired by `lib/core/claim-provenance-repair.cjs` through `scripts/repair-claim-provenance.cjs`: a dry run by default, `--apply` in one write unit per room, edges only, certainty only (an absent or ambiguous source is listed, never guessed). Cross-claim edges stay Phase 273 territory; see `docs/343-ROOM-GRAPH-CENSUS-DECISIONS.md` section 5 for the blast radius.
 
 ## Why a dangling endpoint is legal
 

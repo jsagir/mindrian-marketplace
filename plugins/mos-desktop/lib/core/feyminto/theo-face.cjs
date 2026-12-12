@@ -124,6 +124,11 @@ function capOf(capabilityFor, name, kind) {
 
 function bareCommand(v) { return clean(v).replace(/^\/mos:/, ''); }
 
+// 407-12 (DA407-15): the tier words module (pure, no require), read lazily so this module's require graph stays as it was.
+function additiveKeys() { return require('../theo-additive-keys.cjs'); }
+function hasOwn(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+
+
 // ---- the asked-result readers ------------------------------------------------------------------------------
 function frameworkEntries(results) {
   const out = [];
@@ -132,7 +137,15 @@ function frameworkEntries(results) {
     const name = isObj(r) ? clean(r.framework) : '';
     if (!name || seen.has(name.toLowerCase())) continue;
     seen.add(name.toLowerCase());
-    out.push({ name, read: 'recommend_chain', in_route: true });
+    const entry = { name, read: 'recommend_chain', in_route: true };
+    // 407-12 (DA407-15): named-field reads of the step tier, only when the step has it as an own property.
+    if (hasOwn(r, 'provenance_tier')) {
+      entry.has_tier = true;
+      entry.tier = r.provenance_tier;
+      entry.tier_n_chunks = num(r.tier_n_chunks);
+      entry.tier_n_sources = num(r.tier_n_sources);
+    }
+    out.push(entry);
   }
   for (const n of arr(results.neighborhoods)) {
     const name = isObj(n) ? clean(typeof n.name === 'string' && n.name ? n.name : n.framework) : '';
@@ -243,9 +256,15 @@ function suggestionLines(ask, asked, ctx) {
     fws.forEach((f, i) => {
       const c = capOf(ctx.capabilityFor, f.name, 'framework');
       const tag = 'theo ' + f.read;
-      lines.push('- ' + (f.in_route ? 'Step ' + (i + 1) + ': ' : '') + f.name + ' - ' + c.label + ' (source: ' + tag + ')');
+      // A corpus step says its passage count, and its source count only when it is more than 0 (tierWords).
+      const tier = f.has_tier ? ' - ' + additiveKeys().tierWords(f.tier, { tier_n_chunks: f.tier_n_chunks, tier_n_sources: f.tier_n_sources }) : '';
+      lines.push('- ' + (f.in_route ? 'Step ' + (i + 1) + ': ' : '') + f.name + tier + ' - ' + c.label + ' (source: ' + tag + ')');
       recs.push({ kind: 'framework', name: f.name, capability: c, source: tag, rank: i + 1, in_route: f.in_route });
     });
+    // 407-12 (DA407-15): a route is only as strong as its weakest step; said only when Theo sent a tier.
+    const routeChain = isObj(results.route_chain) ? results.route_chain : null;
+    const chainWords = additiveKeys().chainTierWords(routeChain ? routeChain.chain_tier : undefined, arr(results.route));
+    if (chainWords !== null) lines.push('The route is only as strong as its weakest step: ' + chainWords + '.');
   }
 
   const ops = operationEntries(results);
@@ -357,6 +376,10 @@ function limitationsText(ask, asked, wire) {
       lines.push('Theo listed ' + n + ' ' + (n === 1 ? 'chapter' : 'chapters') + ' for this lens; the total chapter count was not returned to this face.');
     }
     refusalPairs(ask).forEach((r) => lines.push('Theo refused or failed a read: ' + r.tool + ': ' + r.kind + '.'));
+    const route = isObj(ask.results) ? arr(ask.results.route) : [];
+    if (route.some((r) => isObj(r) && hasOwn(r, 'provenance_tier'))) {
+      lines.push('A source tier says where a route step comes from, not whether it fits this nest.');
+    }
     lines.push('A suggestion here has not run. Runnable here means a command exists on this install, not that it was used.');
   } else {
     lines.push('Theo was not asked, so this face carries no Theo guidance (' + clean(ask.not_asked) + ').');

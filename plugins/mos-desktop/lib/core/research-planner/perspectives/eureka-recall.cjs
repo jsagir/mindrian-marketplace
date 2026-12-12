@@ -254,7 +254,8 @@ function buildSubstrate(db, opts) {
     else if (scaffoldPredicate.isScaffoldBasename(base) || /^(CONTEXT|ROOM|MINTO|STATE|BRAIN)$/.test(base)) return;
     if (String(r.source_path || '').indexOf('system:') === 0 && r.type !== 'Artifact' && r.type !== 'claim') return;
     const text = textOfProps(p, cap);
-    if (!text) return;
+    // Quick 261206-1jc D1: a preamble-only note stays a thing titled by its id, never dropped.
+    if (!text && !shared.isPreambleOnly(p)) return;
     const title = titleOfProps(p, r.id);
     things.push({ id: r.id, type: r.type, section: sectionOfNode(r, p, belongsTo), title: title, text: text, tokens: tokenize(text), degree: degree[r.id] || 0, canon_handle: handleFor(r.id, p, title), title_from_field: hasFieldTitle(p) });
   });
@@ -677,6 +678,8 @@ module.exports = {
   deriveStatus: deriveStatus,
   writeJsonl: writeJsonl,
   readJsonl: readJsonl,
+  // Quick 261211-k2m: reused by lib/core/claim-provenance-repair.cjs (behaviour unchanged).
+  fileArtifactId: fileArtifactId,
   questionSetFor: questionSetFor,
   runRecall: runRecall,
   _test: { tokenize: tokenize, jaccard: jaccard, pairKey: pairKey, slotTerm: slotTerm, abstractTerm: abstractTerm, runTagNow: runTagNow, NOT_RESEARCHABLE_PAIR: NOT_RESEARCHABLE_PAIR },

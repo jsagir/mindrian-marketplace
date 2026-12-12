@@ -157,6 +157,26 @@ async function graphWrite(db, params) {
   });
 }
 
+// Phase 407 (design section 0 and 4.6, task T3): the commit door trusts rows with
+// these keys; only server code writes them, never an MCP client; other local
+// writers stay a stated residual.
+// Phase 408 (CTO-12, CTO-13): the opportunity filing script trusts the raise record of
+// its own cards and its consumed marker; reserving the prefixes stops a forged row over
+// MCP only; a local writer with a shell remains a stated residual (CTO-3); gate_closed:
+// is not reserved.
+const RESERVED_DEDUPE_PREFIXES = Object.freeze([
+  'gate_answer:', 'decision_audit:', 'decision_audit_override:', 'gate_raised:', 'opportunity_pyramid_filed:',
+]);
+
+/** The reserved prefix that `key` starts with, or null. */
+function reservedDedupePrefix(key) {
+  if (typeof key !== 'string') return null;
+  for (const prefix of RESERVED_DEDUPE_PREFIXES) {
+    if (key.startsWith(prefix)) return prefix;
+  }
+  return null;
+}
+
 /**
  * memory_event: append-only observation log through navigation.logMemoryEvent
  * (the ONLY door). Always logs event_type 'mcp_client_event_logged' (the
@@ -173,6 +193,12 @@ async function memoryEvent(db, params) {
   });
   if (typeof p.dedupeKey === 'string' && p.dedupeKey.length > 0) {
     body.dedupe_key = p.dedupeKey;
+  }
+  // Phase 407 (T3): checked after body is built, so a key that arrives inside
+  // payload.dedupe_key is seen too. A pure string check; the db handle is not touched.
+  const reserved = reservedDedupePrefix(body.dedupe_key);
+  if (reserved !== null) {
+    return { ok: false, reason: 'reserved_dedupe_key', prefix: reserved };
   }
   return navigation.logMemoryEvent(db, 'mcp_client_event_logged', body);
 }
@@ -336,5 +362,6 @@ module.exports = {
   graphQuery,
   graphWrite,
   memoryEvent,
+  RESERVED_DEDUPE_PREFIXES,
   _internal: { resolveSessionRoomDir, currentClientVersion, writePathRefusal },
 };

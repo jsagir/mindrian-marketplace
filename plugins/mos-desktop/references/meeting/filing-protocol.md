@@ -69,12 +69,60 @@ the three named here:
   is the key. The `context` is never the key. A re-file that changes a
   confirmed claim makes a new proposed version and leaves the confirmed claim
   as it was.
+  A meeting claim links `SOURCED_FROM` to the meeting artifact when one is
+  in the room graph (`meetings/<meeting_id>/transcript`,
+  `meetings/<meeting_id>`, `meetings/<meeting_id>/summary`, in that order;
+  quick 261211-j90). Otherwise the reply says provenance none. To link, file
+  the transcript first with `artifact_file`, section `meetings`,
+  filename <meeting_id>/transcript (quick 261211-m7q). That writes
+  `meetings/<meeting_id>/transcript.md`, the same file and node the CLI
+  writes. Start the content with a frontmatter block that holds
+  `meeting_id`, `meeting_date`, `valid_at` (the meeting time, ISO) and
+  `has_event_date: true`, so the meeting node carries the meeting date.
+  Give `claim_index` to every claim of a turn with 2 or more claims,
+  counting from 0, and give none to a lone claim. Filing a claim again with
+  the same `meeting_id`, `segment` and `claim_index` from any session
+  updates that claim and adds the link; it does not make a second claim.
+- **The meeting date on `artifact_file` (quick 261211-n4v).** Use the
+  meeting id form `YYYY-MM-DD-<slug>` (the CLI form), so `artifact_file`
+  can date the meeting even when the content has no frontmatter. The
+  frontmatter needs only `meeting_date`: the meeting time in ISO with its
+  offset, for example `2026-12-09T10:00:00+02:00`. `artifact_file` runs the
+  same `requireValidAt` gate as the CLI and adds `valid_at` and
+  `has_event_date: true`. A time of day with no zone is read in the
+  time zone of the machine that files it (owner ruling 2026-12-11); an offset,
+  `Z` or a zone name such as `Asia/Jerusalem` is read as given, and the
+  reply names the zone it used. A date with no time of day gets a 12:00 UTC
+  placeholder. Dates already stored in a room do not change. The reply
+  carries `meeting_date` (ISO) and `meeting_date_detail` (`source`,
+  `stamped`, `on_node` read back from the graph, and one `plain`
+  sentence). `meeting_date none` means the meeting node has no date; the
+  `plain` sentence names the reason and the step to add `meeting_date`. A
+  re-file over a meeting node first filed without a date adds the date to
+  its properties but keeps its `valid_from`. The receipt field
+  `reasoning_node.provenance.target_checked` is `after_index` (read back
+  after the index step), `pending_index` (the index failed) or `not_read`
+  (the read back failed).
+- **The meetings folder and the anchor answer (quick 261211-m7q).**
+  `meetings` is a structural room folder that every room can hold,
+  not a blueprint section. No section job anchors it, so `artifact_file` answers
+  `anchor_edge` `section_job_unresolved` with the step to declare a job for
+  the section. That answer is expected here. Tell the navigator in one line;
+  the claim link is not affected. To give the folder a job, follow the
+  declare step the answer names.
+  The CLI `/mos:file-meeting` now names the meeting and files and indexes its
+  transcript at Step 2b, before the first claim (quick 261211-k2m). It writes
+  each claim with the same meeting id, key shape and link options as this
+  tool, so claims from both surfaces link to the meeting transcript the same
+  way.
 - **Gap 3, a direct claim write. CLOSED by plan 276-12.** The `claim_write`
   MCP tool writes one typed DIKW claim through `writeClaimNode`, which
   routes through `lib/core/node-insert.cjs`, the single node-write
   chokepoint every writer in this repo shares. An invalid `knowledge_type`
   is refused at the schema boundary and again by `writeClaimNode` itself,
-  never silently coerced to a nearby value.
+  never silently coerced to a nearby value. `claim_write` names its source
+  with `source_node_id` or `source_segment`; a named or found source gets
+  one `SOURCED_FROM` provenance edge in the same write (quick 261211-j90).
 
 What an MCP caller CAN do today: walk the Four Claimify Passes below
 itself, in one context, over the transcript it already holds; persist each
