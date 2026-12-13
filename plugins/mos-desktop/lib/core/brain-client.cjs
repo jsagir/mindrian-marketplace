@@ -1803,12 +1803,43 @@ function _rungFromShape(shape) {
 function _plainObject(v) {
   return (v && typeof v === 'object' && !Array.isArray(v)) ? Object.assign({}, v) : null;
 }
+// 2026-12-13 (core Theo 257be5f9): brain_ask question mode returns the named Framework as row 1
+// ({kind:'framework', name, tier, matched_via}) before the chunk rows. Projected by its own four named keys, each
+// type-checked and capped; any other row keeps the chunk projection. Before this the framework row became {}.
+const _FW_ROW_STR = (v, max) => (typeof v === 'string' && v.length > 0 && v.length <= max ? v : undefined);
+function _projectGroundingRow(r) {
+  if (r.kind === 'framework') {
+    const name = _FW_ROW_STR(r.name, 128);
+    if (!name) return null;
+    return { kind: 'framework', name, tier: _FW_ROW_STR(r.tier, 32), matched_via: _FW_ROW_STR(r.matched_via, 64) };
+  }
+  return { chapterId: r.chapterId, section: r.section, score: r.score, snippet: r.snippet };
+}
 function _projectGroundingRows(rows) {
   return Array.isArray(rows)
     ? rows
         .filter((r) => r && typeof r === 'object')
-        .map((r) => ({ chapterId: r.chapterId, section: r.section, score: r.score, snippet: r.snippet }))
+        .map(_projectGroundingRow)
+        .filter(Boolean)
     : [];
+}
+
+// Quick 261213-dnf: a Framework the person names wins directive.guided.framework over the chain's
+// rank-1 step. Theo orders the framework rows longest match first, so the first one is the mention.
+// Two different names that tie at that longest length are ambiguous: the chain choice stays.
+function _namedFrameworkMention(rows) {
+  const fw = _projectGroundingRows(rows).filter((r) => r.kind === 'framework');
+  if (fw.length === 0) return null;
+  const first = fw[0].name;
+  const tie = fw.slice(1).some((r) => r.name !== first && r.name.length === first.length);
+  return tie ? null : first;
+}
+function _guidedDirective(chainChoice, named, rung) {
+  if (!named) return { questions: [], framework: chainChoice, stage: rung, framework_source: 'chain' };
+  const guided = { questions: [], framework: named, stage: rung, framework_source: 'named' };
+  // The chain's own choice is kept beside it, never dropped (also in next_gate.options).
+  if (chainChoice && chainChoice !== named) guided.chain_framework = chainChoice;
+  return guided;
 }
 
 async function _composeTheoAsk(payload, question, deps, opts) {
@@ -1988,7 +2019,7 @@ async function _composeTheoAsk(payload, question, deps, opts) {
     // Phase 409 P5 (design Section 12): method_context is set only by the brain_ask shim, never copied from Theo.
     delete out.method_context;
     out.directive = {
-      guided: { questions: [], framework: (sortedOptions[0] && sortedOptions[0].framework) || null, stage: rung },
+      guided: _guidedDirective((sortedOptions[0] && sortedOptions[0].framework) || null, _namedFrameworkMention(payload.rows), rung),
     };
     out.next_gate = { sub_shape: 'F.1', options: sortedOptions };
     const grounding = {
@@ -2033,7 +2064,7 @@ async function _composeTheoAsk(payload, question, deps, opts) {
     delete out.query_terms;
     // Phase 409 P5 (design Section 12): method_context is set only by the brain_ask shim, never copied from Theo.
     delete out.method_context;
-    out.directive = { guided: { questions: [], framework: null, stage: rung } };
+    out.directive = { guided: _guidedDirective(null, _namedFrameworkMention(payload && payload.rows), rung) };
     out.next_gate = { sub_shape: 'F.1', options: [] };
     out.grounding = stampWireFacts({
       source: 'theo',

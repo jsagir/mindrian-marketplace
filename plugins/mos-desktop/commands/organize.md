@@ -24,13 +24,6 @@ deprecated_redirect: "rooms organize"
 deprecated_removal: "v1.14.0"
 teaching: "Deprecated alias. Use /mos:rooms organize to manage the room portfolio hierarchy; organize is folded into the multi-room surface. Scheduled removal: v1.14.0."
 ui_reference: skills/ui-system/SKILL.md
-allowed-tools:
-  - Read
-  - Write
-  - Bash
-  - Glob
-  - Grep
-  - AskUserQuestion
 # == Phase 172-06 CIRS R1 exclude (Canon Part 11) ==
 connector:
   excluded: true

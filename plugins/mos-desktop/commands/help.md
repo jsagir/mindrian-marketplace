@@ -18,12 +18,6 @@ job_so: "find the right move without reading the full list"
 job_sentence_status: "provisional"
 teaching: "When the surface feels overwhelming, /mos:help is a selector: 11 command families across 3 cards, each family's commands are the options, and the one you pick runs. Add --list for the full text view, or /mos:help <family-id> for one family's full command list."
 ui_reference: skills/ui-system/SKILL.md
-allowed-tools:
-  - Read
-  - Glob
-  - Bash
-  - AskUserQuestion
-  - Skill
 # == Phase 172-06 CIRS R1 exclude (Canon Part 11) ==
 connector:
   excluded: true

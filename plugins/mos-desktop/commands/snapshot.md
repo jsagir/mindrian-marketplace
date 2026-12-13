@@ -27,10 +27,6 @@ usage: /mos:snapshot [ROOM_PATH] [--output PATH] [--open]
 category: export
 surface: cli, desktop, cowork
 requires: room
-allowed-tools:
-  - Bash
-  - Read
-  - AskUserQuestion
 # == Phase 172-06 CIRS R1 exclude (Canon Part 11) ==
 connector:
   excluded: true

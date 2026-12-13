@@ -21,12 +21,6 @@ teaching: "When you just installed MindrianOS, /mos:onboard walks you through th
 # Per docs/reward-before-investment-rule.md line 68-70: first screen is a question, not a tutorial. Remediation tracked as follow-up phase.
 interactive_first_reward: reframe_question
 ui_reference: skills/ui-system/SKILL.md
-allowed-tools:
-  - Read
-  - Write
-  - Bash
-  - WebFetch
-  - AskUserQuestion
 # == Phase 172-06 CIRS R1 exclude (Canon Part 11) ==
 connector:
   excluded: true

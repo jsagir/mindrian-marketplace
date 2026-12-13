@@ -32,7 +32,6 @@ ui_reference: skills/ui-system/SKILL.md
 # not a restriction list (frontmatter contract), so this removes the per-spawn permission
 # prompt rather than granting a capability the command did not already have. Scoped to the
 # invoking turn; clears on the next message.
-allowed-tools: Read Write Bash Glob AskUserQuestion Task
 # == Phase 172-06 CIRS R1 exclude (Canon Part 11) ==
 connector:
   excluded: true

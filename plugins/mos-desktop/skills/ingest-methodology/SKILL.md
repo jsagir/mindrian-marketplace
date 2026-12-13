@@ -20,7 +20,6 @@ interactive_first_reward: "--none (diagnostic surface)"
 kind: utility
 autonomous_safe: false
 disable-model-invocation: true
-allowed-tools: Read Write Bash Glob AskUserQuestion
 # == Phase 172-12 connector frontmatter (CIRS R1 WIRED / R2 born-wired) ==
 # /mos:ingest-methodology is the maintainer surface for the CIRS born-wired
 # pipeline itself (lib/core/methodology-ingest.cjs ingestPlan step-5). It is WIRED

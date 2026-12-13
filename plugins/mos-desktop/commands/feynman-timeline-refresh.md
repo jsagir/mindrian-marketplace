@@ -15,7 +15,6 @@ job_so: "follow how my understanding of the section grew"
 job_sentence_status: "provisional"
 teaching: "When a section's FEYNMAN.md timeline feels stale, /mos:feynman-timeline-refresh rebuilds the auto-section from the memory event log. Human-authored prose stays byte-preserved."
 disable-model-invocation: false
-allowed-tools: Bash(node *), AskUserQuestion
 kind: utility
 frameworks: []
 produces: "room/*/FEYNMAN.md"

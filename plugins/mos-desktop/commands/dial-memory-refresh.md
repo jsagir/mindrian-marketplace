@@ -15,7 +15,6 @@ job_so: "see the paths I chose while my own prose stays untouched"
 job_sentence_status: "provisional"
 teaching: "When a section's Dial Memory feels stale, /mos:dial-memory-refresh rebuilds the auto-section from the SELECTED_REACH / PIVOTED / DRSCH relationship layer. Human-authored prose stays byte-preserved."
 disable-model-invocation: false
-allowed-tools: Bash(node *), AskUserQuestion
 kind: utility
 frameworks: []
 produces: "room/*/FEYNMAN.md"

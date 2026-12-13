@@ -19,7 +19,6 @@ job_want: "to view and change the current conversation state"
 job_so: "match the conversation to the work in front of me"
 job_sentence_status: "provisional"
 teaching: "When you want to see or set how Larry should render right now, /mos:operator shows the conversation state machine: JUST_TALK, EXPLORE_CAPTURE, BUILD_ROOM, METHODOLOGY, or DECISION_GATE."
-allowed-tools: Bash Read AskUserQuestion
 disable-model-invocation: false
 # == Phase 143.3 connector frontmatter ==
 connector:

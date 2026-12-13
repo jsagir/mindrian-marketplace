@@ -17,7 +17,6 @@ job_sentence_status: "provisional"
 teaching: "When you have multiple venture rooms and need to switch, list, or archive them, /mos:rooms manages the registry. One person, many ventures."
 interactive_first_reward: --none (scripting only)
 ui_reference: skills/ui-system/SKILL.md
-allowed-tools: Read Write Bash Glob AskUserQuestion
 # == Phase 172-06 CIRS R1 exclude (Canon Part 11) ==
 connector:
   excluded: true

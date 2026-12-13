@@ -32,7 +32,6 @@ frameworks: []
 produces: "room/**/grades/*"
 inputs: ["a populated room (preferred), a pasted grant-application draft, or a finished application to decompose into a room"]
 autonomous_safe: true
-allowed-tools: Read Write Bash Glob AskUserQuestion
 connector:
   connects_to_spine: true
   sensor_triggers: []

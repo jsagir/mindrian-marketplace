@@ -25,7 +25,6 @@ deprecated_redirect: "session-report"
 deprecated_removal: "v2.0.0-beta.86"
 teaching: "Deprecated alias. Use /mos:session-report to get a clean structured report of the conversation you just had. Scheduled removal: v2.0.0-beta.86."
 ui_reference: skills/ui-system/SKILL.md
-allowed-tools: Bash, AskUserQuestion
 # == Phase 172-06 CIRS R1 exclude (Canon Part 11) ==
 connector:
   excluded: true

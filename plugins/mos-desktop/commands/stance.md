@@ -21,10 +21,6 @@ hitl_why: "A single reversible cycle-and-confirm pick over a small closed stance
 interactive_first_reward: "--none (diagnostic surface)"
 teaching: "When you want Larry to shift how he talks to you this session -- pull evidence, deliver decisively, stay Socratic, or challenge you -- /mos:stance flips the dial in one confirm. Offered when relevant, never forced."
 ui_reference: skills/ui-system/SKILL.md
-allowed-tools:
-  - Read
-  - Bash
-  - AskUserQuestion
 # == Phase 172-06 CIRS R1 exclude (Canon Part 11) ==
 connector:
   excluded: true

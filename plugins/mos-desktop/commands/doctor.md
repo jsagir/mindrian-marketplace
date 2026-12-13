@@ -17,10 +17,6 @@ job_want: "to diagnose install drift, room identity gaps and display problems, w
 job_so: "get back to my work on a sound setup"
 job_sentence_status: "provisional"
 teaching: "When something feels off with the install, /mos:doctor diagnoses install-state drift, ROOM.md gaps, statusline visibility, and UI compliance. Optionally repairs with --fix."
-allowed-tools:
-  - Bash
-  - Read
-  - AskUserQuestion
 # == Phase 172-06 CIRS R1 exclude (Canon Part 11) ==
 connector:
   excluded: true

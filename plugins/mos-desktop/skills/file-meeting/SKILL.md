@@ -27,7 +27,6 @@ interactive_first_reward: paragraph_preview
 # flow; this removes the per-spawn prompt for this dispatch shape. Tracked pending
 # in data/subagent-dispatch-grants.json (row: commands/file-meeting.md); ratification
 # to status:"granted" is plan 265-23's job, not this plan's.
-allowed-tools: Read Write Bash Glob AskUserQuestion Task
 # == Phase 165 connector (close the file-meeting orphan; D-165-07) ==
 # The meeting-filing event dispatches the blind-spot trigger sensors. Rides the
 # EXISTING 'contradiction' reach (a filed meeting that contradicts a confident

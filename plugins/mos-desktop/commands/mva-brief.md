@@ -24,7 +24,6 @@ deprecated_redirect: "structure-argument"
 deprecated_removal: "v2.0.0-beta.86"
 teaching: "Deprecated alias. Use /mos:structure-argument and choose the Seed depth to turn a venture sentence into a first argument pyramid. Scheduled removal: v2.0.0-beta.86."
 ui_reference: skills/ui-system/SKILL.md
-allowed-tools: Bash, AskUserQuestion
 # == Phase 172-06 CIRS R1 exclude (Canon Part 11) ==
 connector:
   excluded: true
