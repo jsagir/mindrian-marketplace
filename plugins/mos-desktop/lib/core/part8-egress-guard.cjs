@@ -444,6 +444,25 @@ function _isFreeFormTool(toolName) {
  * adds no word list. classify() blocks on it (class write_blocked) after the
  * CONTENT-SET scan and the empty-payload proof.
  */
+// Phase 409 P5 (design Section 18): the brain_ask names of the plugin shim
+// (scripts/mindrian-brain-mcp-client.cjs): the plugin scope, the project scope,
+// and the bare name when classified by a local caller.
+const SHIM_BRAIN_ASK_RE = /^(?:brain_ask|mcp__(?:plugin_[A-Za-z0-9_-]+_)?mindrian-brain__brain_ask)$/;
+const METHOD_VIEW_DEPTHS = Object.freeze(['next_step', 'full']);
+function _isShimBrainAsk(toolName) {
+  return typeof toolName === 'string' && SHIM_BRAIN_ASK_RE.test(toolName);
+}
+function _methodViewOk(mv) {
+  if (mv === null || typeof mv !== 'object' || Array.isArray(mv)) return false;
+  const keys = Object.keys(mv);
+  if (keys.length !== 2 || keys.indexOf('name') === -1 || keys.indexOf('depth') === -1) return false;
+  return typeof mv.name === 'string' && mv.name.length >= 1 && mv.name.length <= 128 &&
+    METHOD_VIEW_DEPTHS.indexOf(mv.depth) !== -1;
+}
+function _methodViewBlock() {
+  return { verdict: 'block', class: 'method_view_refused', token_class: null, reason: 'brain_ask method_view must be {name, depth} and goes only to the plugin shim' };
+}
+
 function _isBrainWriteTool(toolName) {
   if (typeof toolName !== 'string') return false;
   return toolName.indexOf('brain_write') !== -1;
@@ -835,7 +854,125 @@ const TYPED_READ_TOOLS = Object.freeze({
     stringKey: 'statement',
     fields: Object.freeze({}),
   }),
+  // Phase 409 P2 (Theo readers, design Section 18): the method readers and the
+  // four theo-context toolbox tools. Every value is a closed handle, an enum
+  // (pinned ids come from data/theo-method-pin.json), an integer, a boolean or
+  // a closed pattern; theo_search_sources.query is free text and theoVerdict
+  // decides it (the content scan, never a free pass). genericFallback (CTO-1):
+  // when the typed proof declines, the generic content arm decides the call as
+  // it did before this plan, so a model-direct call that passes today still
+  // passes. Enums and patterns: theo-context limits.js at 3ff97a0, :292-302.
+  method_recipe: Object.freeze({
+    kind: 'handle', required: [], optional: ['recipe_id', 'framework'],
+    exactlyOne: Object.freeze(['recipe_id', 'framework']), genericFallback: true,
+    fields: Object.freeze({ recipe_id: Object.freeze({ enumFrom: 'recipe_ids' }), framework: 'handle' }),
+  }),
+  method_biases: Object.freeze({
+    kind: 'handle', required: ['framework'], optional: [], genericFallback: true,
+    fields: Object.freeze({ framework: 'handle' }),
+  }),
+  method_claims: Object.freeze({
+    kind: 'handle', required: ['method'], optional: ['limit', 'claim_type'], genericFallback: true,
+    fields: Object.freeze({
+      method: 'handle',
+      limit: Object.freeze({ min: 1, max: 200 }),
+      claim_type: Object.freeze({ enum: Object.freeze(['anatomy']) }),
+    }),
+  }),
+  vocabulary_snapshot: Object.freeze({
+    kind: 'handle', required: [], optional: ['sections'], genericFallback: true,
+    fields: Object.freeze({ sections: 'bool' }),
+  }),
+  theo_find_job: Object.freeze({
+    kind: 'handle', required: ['job_tags'], optional: ['problem_type', 'suspected_biases'], genericFallback: true,
+    fields: Object.freeze({
+      job_tags: Object.freeze({ enumListFrom: 'user_job_ids', min: 1, max: 3 }),
+      problem_type: Object.freeze({ enum: Object.freeze(['UnDefined', 'IllDefined', 'WellDefined', 'Wicked']) }),
+      suspected_biases: Object.freeze({ enumListFrom: 'bias_ids', min: 0, max: 5 }),
+    }),
+  }),
+  theo_method_step: Object.freeze({
+    kind: 'handle',
+    required: ['action'],
+    optional: ['recipe_id', 'method', 'step_id', 'definition_version', 'declared_field_ids', 'skip_reason', 'problem_type'],
+    exactlyOne: Object.freeze(['recipe_id', 'method']),
+    genericFallback: true,
+    fields: Object.freeze({
+      action: Object.freeze({ enum: Object.freeze(['view', 'report_complete']) }),
+      recipe_id: Object.freeze({ enumFrom: 'recipe_ids' }),
+      method: 'handle',
+      // PROCESS_STEP_ID_PATTERN or RECIPE_STEP_ID_PATTERN (theo-context limits.js).
+      step_id: Object.freeze({
+        pattern: /^(?:(?=.{1,160}$)(?:[a-z0-9]{1,64}::[a-z0-9]{1,64}(?:-[a-z0-9]{1,64}){0,8}::(?:s\d{2}(?:::p\d{2})?|p\d{2}|t\d{2})|phase42::(?:framework|command)::[a-z0-9]{1,64}(?:-[a-z0-9]{1,64}){0,15}::[a-z0-9]{1,64}(?:-[a-z0-9]{1,64}){0,15}|export13-[0-9a-f]{16})|(?:decision-audit|file-a-source|minto-opportunity-pyramid)@v\d{1,3}#\d{2})$/,
+        max: 160,
+      }),
+      definition_version: Object.freeze({ pattern: /^(recipe:[a-z-]+@v\d{1,3}|method:[a-z0-9-]{1,64}@[0-9a-f]{16})$/, max: 100 }),
+      declared_field_ids: Object.freeze({
+        enumList: Object.freeze(['expected_output', 'ask_answer', 'review_judgment', 'carried_output']), min: 0, max: 4,
+      }),
+      skip_reason: Object.freeze({ enum: Object.freeze(['not_applicable', 'person_declined']) }),
+      problem_type: Object.freeze({ enum: Object.freeze(['UnDefined', 'IllDefined', 'WellDefined', 'Wicked']) }),
+    }),
+  }),
+  theo_explain_method: Object.freeze({
+    kind: 'handle', required: ['method'], optional: [], genericFallback: true,
+    fields: Object.freeze({ method: 'handle' }),
+  }),
+  theo_search_sources: Object.freeze({
+    kind: 'freeform',
+    required: ['query'],
+    optional: [],
+    stringKey: 'query',
+    genericFallback: true,
+    fields: Object.freeze({}),
+  }),
 });
+
+// Phase 409 P2: the pinned enums of the typed rows (recipe ids, user job ids,
+// bias ids) from data/theo-method-pin.json. Read once with fs.readFileSync and
+// JSON.parse, never require (the hook module-count pins: LZ5 of
+// tests/test-386-folder-memory-lazy-timeline.cjs and
+// tests/test-369-hook-require-graph.cjs). An unreadable or malformed pin gives
+// empty sets: the typed proof declines and the generic arm decides (fail closed).
+let METHOD_PIN_PATH = path.join(__dirname, '..', '..', 'data', 'theo-method-pin.json');
+let _methodPinEnums; // undefined = not read yet
+
+function _stringSet(list) {
+  const out = new Set();
+  if (!Array.isArray(list)) return out;
+  for (let i = 0; i < list.length; i++) {
+    if (typeof list[i] === 'string' && list[i].length > 0) out.add(list[i]);
+  }
+  return out;
+}
+
+function _loadMethodPinEnums() {
+  if (_methodPinEnums !== undefined) return _methodPinEnums;
+  let enums = { recipe_ids: new Set(), recipe_rows: new Map(), user_job_ids: new Set(), bias_ids: new Set() };
+  try {
+    const doc = JSON.parse(fs.readFileSync(METHOD_PIN_PATH, 'utf8'));
+    if (doc !== null && typeof doc === 'object' && !Array.isArray(doc)) {
+      const recipes = Array.isArray(doc.recipes) ? doc.recipes : [];
+      enums = {
+        recipe_ids: _stringSet(recipes.map(function (r) { return r && typeof r === 'object' ? r.recipe_id : null; })),
+        recipe_rows: new Map(recipes.filter((r) => r && typeof r.recipe_id === 'string').map((r) => [r.recipe_id, r])),
+        user_job_ids: _stringSet(doc.user_job_ids),
+        bias_ids: _stringSet(doc.bias_ids),
+      };
+    }
+  } catch (_e) {
+    // keep the empty sets
+  }
+  _methodPinEnums = Object.freeze(enums);
+  return _methodPinEnums;
+}
+
+// Test seam: point the pin reader at another file (or back to the default with
+// no argument) and forget the cached enums.
+function _resetMethodPinForTest(pinPath) {
+  METHOD_PIN_PATH = typeof pinPath === 'string' ? pinPath : path.join(__dirname, '..', '..', 'data', 'theo-method-pin.json');
+  _methodPinEnums = undefined;
+}
 
 const BRAIN_ASK_OP_NAMES = Object.freeze(['list_frameworks', 'framework_edges', 'framework_chain_slice']);
 const BRAIN_ASK_EDGE_TYPE_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -894,9 +1031,18 @@ const KNOWN_SHAPE_TOOLS = Object.freeze(new Set([
 ]));
 
 // True when the name has its own typed arm (exact keys, fail closed), so the
-// generic content arm must not decide it.
-function _hasTypedArm(base) {
-  return base.indexOf('brain_') === 0 || KNOWN_SHAPE_TOOLS.has(base) || Object.prototype.hasOwnProperty.call(TYPED_READ_TOOLS, base);
+// generic content arm must not decide it. Phase 409 P2 (CTO-1): a row with
+// genericFallback answers false when its typed proof declines on this payload,
+// so the generic content arm decides that call exactly as before the row.
+function _hasTypedArm(base, payload, toolName) {
+  if (base.indexOf('brain_') === 0 || KNOWN_SHAPE_TOOLS.has(base)) return true;
+  if (!Object.prototype.hasOwnProperty.call(TYPED_READ_TOOLS, base)) return false;
+  const row = TYPED_READ_TOOLS[base];
+  if (row.genericFallback !== true) return true;
+  const name = typeof toolName === 'string' ? toolName : base;
+  return row.kind === 'freeform'
+    ? _typedFreeformString(payload, name) !== null
+    : _proveTypedReadShape(payload, name) !== null;
 }
 let _toolClassTable; // undefined = not read yet; null = unreadable (every name is content)
 
@@ -954,10 +1100,11 @@ function _genericContentVerdict(payload, opts) {
       return { verdict: 'block', class: 'content_set', token_class: null, reason: 'string_over_cap', leaf_path: strings[i].path, cap: CONTENT_STRING_CAP };
     }
   }
-  if (_primaryFreeFormKey(payload) !== null) {
-    return theoVerdict(payload, { toolName: opts.toolName, roomDir: opts.roomDir, lexicon: opts.lexicon });
-  }
-  let leafOpts = { toolName: opts.toolName, roomDir: opts.roomDir, lexicon: opts.lexicon };
+  const leafOpts = {
+    toolName: opts.toolName, roomDir: opts.roomDir, lexicon: opts.lexicon,
+    requireRoomScan: _typedToolBase(opts.toolName) === 'theo_method_step',
+  };
+  if (_primaryFreeFormKey(payload) !== null) return theoVerdict(payload, leafOpts);
   if (!opts.lexicon && opts.roomDir === undefined) {
     leafOpts.roomDir = _roomLexicon ? _roomLexicon.resolveLexiconRoomDir() : null;
   }
@@ -996,11 +1143,37 @@ function _isSeedList(v) {
   return true;
 }
 
+// The members of a closed enum spec: a literal list, or a pinned set by name.
+function _enumHas(list, fromName, value) {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  if (Array.isArray(list)) return list.indexOf(value) !== -1;
+  if (typeof fromName !== 'string') return false;
+  const set = _loadMethodPinEnums()[fromName];
+  return set instanceof Set && set.has(value);
+}
+
 function _typedFieldOk(spec, value) {
   if (spec === 'handle') return _isKnownFrameworkHandle(value);
   if (spec === 'seeds') return _isSeedList(value);
-  if (spec !== null && typeof spec === 'object') return _inIntRange(value, spec);
-  return false;
+  if (spec === 'bool') return typeof value === 'boolean';
+  if (spec === null || typeof spec !== 'object') return false;
+  // Phase 409 P2 specs (design Section 18).
+  if (Object.prototype.hasOwnProperty.call(spec, 'enum')) return _enumHas(spec.enum, null, value);
+  if (Object.prototype.hasOwnProperty.call(spec, 'enumFrom')) return _enumHas(null, spec.enumFrom, value);
+  if (Object.prototype.hasOwnProperty.call(spec, 'enumList') || Object.prototype.hasOwnProperty.call(spec, 'enumListFrom')) {
+    if (!Array.isArray(value) || value.length < spec.min || value.length > spec.max) return false;
+    const seen = new Set();
+    for (let i = 0; i < value.length; i++) {
+      if (seen.has(value[i])) return false;
+      seen.add(value[i]);
+      if (!_enumHas(spec.enumList, spec.enumListFrom, value[i])) return false;
+    }
+    return true;
+  }
+  if (spec.pattern instanceof RegExp) {
+    return typeof value === 'string' && value.length >= 1 && value.length <= spec.max && spec.pattern.test(value);
+  }
+  return _inIntRange(value, spec);
 }
 
 // One long opaque token (32 or more characters without a space) is the shape
@@ -1060,6 +1233,21 @@ function _typedFreeformString(payload, toolName) {
   return s;
 }
 
+// The pin defines recipe versions and ordered step positions. Method ids currently
+// have no pinned provenance, so the generic content scan decides those requests.
+function _methodStepIdsKnown(payload) {
+  const { recipe_id, step_id, definition_version } = payload;
+  if (step_id === undefined && definition_version === undefined) return true;
+  const recipe = _loadMethodPinEnums().recipe_rows.get(recipe_id);
+  if (!recipe || !Number.isInteger(recipe.version)) return false;
+  const versioned = recipe_id + '@v' + recipe.version;
+  if (definition_version !== undefined && definition_version !== 'recipe:' + versioned) return false;
+  if (step_id === undefined) return true;
+  if (!Array.isArray(recipe.step_frameworks) || !step_id.startsWith(versioned + '#')) return false;
+  const position = Number(step_id.slice(versioned.length + 1));
+  return position >= 1 && position <= recipe.step_frameworks.length && Array.isArray(recipe.step_frameworks[position - 1]);
+}
+
 /**
  * _proveTypedReadShape(payload, toolName) -> null | { class, reason }
  *
@@ -1074,10 +1262,19 @@ function _proveTypedReadShape(payload, toolName) {
   const row = TYPED_READ_TOOLS[base];
   if (!row || row.kind !== 'handle') return null;
   if (!_hasExactKeys(payload, row.required, row.optional)) return null;
+  // Phase 409 P2: exactly one key of the pair is present (never both, never neither).
+  if (row.exactlyOne) {
+    let present = 0;
+    for (let i = 0; i < row.exactlyOne.length; i++) {
+      if (Object.prototype.hasOwnProperty.call(payload, row.exactlyOne[i])) present += 1;
+    }
+    if (present !== 1) return null;
+  }
   const keys = Object.keys(payload);
   for (let i = 0; i < keys.length; i++) {
     if (!_typedFieldOk(row.fields[keys[i]], payload[keys[i]])) return null;
   }
+  if (base === 'theo_method_step' && !_methodStepIdsKnown(payload)) return null;
   return { class: 'typed_read_shape', reason: base + ' typed read: exact keys, canonical handles' };
 }
 
@@ -1981,7 +2178,7 @@ function _theoShapedVerdict(str, shape, payload, opts) {
   // 2. The recognizer stays the allow fast path (never for a body, a prose
   // hit or pasted text: plan 395-13 review CR-04, the paste rule of step 6
   // must see a quoted span first).
-  if (kind !== 'body' && shape.quoted !== true && !proseHit && _proveTypedQuestion(str)) {
+  if (!opts.requireRoomScan && kind !== 'body' && shape.quoted !== true && !proseHit && _proveTypedQuestion(str)) {
     return { verdict: 'allow', class: 'typed_question', token_class: null, reason: 'closed-vocabulary methodology question' };
   }
 
@@ -2199,7 +2396,7 @@ function _theoStringVerdict(str, payload, opts) {
   }
 
   // 2. The recognizer stays as the allow fast path.
-  if (_proveTypedQuestion(str)) {
+  if (!opts.requireRoomScan && _proveTypedQuestion(str)) {
     return { verdict: 'allow', class: 'typed_question', token_class: null, reason: 'closed-vocabulary methodology question' };
   }
 
@@ -2380,7 +2577,23 @@ function _classifyUnscoped(payload, opts) {
   // 0. Plan 392-03: every string leaf is normalised (NFKC, then every \p{Cf}
   // format character stripped) before any rule below runs. A fullwidth or
   // zero-width-joined key, address or room word is judged in its plain form.
+  const methodStep = _typedToolBase(toolName) === 'theo_method_step';
+  const typedPayload = methodStep ? payload : null;
   payload = _normalizePayloadLeaves(payload);
+
+  // 0c. Phase 409 P5 (design Section 18, branch Y): brain_ask method_view. The
+  // plugin shim reads the named recipe or method on this machine and never sends
+  // the key to Theo. On a shim name, a method_view that is exactly
+  // {name: string 1 to 128, depth: next_step | full} is removed before the scan,
+  // so the verdict equals the verdict without it. The transport sets wire
+  // when it will forward the original arguments. It refuses method_view
+  // even on a shim name.
+  if (_typedToolBase(toolName) === 'brain_ask' && !Array.isArray(payload) && Object.prototype.hasOwnProperty.call(payload, 'method_view')) {
+    if (opts.wire === true || !_isShimBrainAsk(toolName) || !_methodViewOk(payload.method_view)) return _methodViewBlock();
+    const rest = Object.assign({}, payload);
+    delete rest.method_view;
+    payload = rest;
+  }
 
   // 1. CONTENT-SET: the shipped default-deny scan is the discriminator.
   // Plan 386-33 (option-e): for a free-form string that is decided by shape
@@ -2481,7 +2694,7 @@ function _classifyUnscoped(payload, opts) {
   // 3b2. Plan 386-25 (E-TYPED): typed Theo read tools by shape (exact keys,
   // canonical handles, integers). After step 1 and before the navigator
   // release arm; it only narrows ambiguous.
-  const typedShape = _proveTypedReadShape(payload, toolName);
+  const typedShape = _proveTypedReadShape(typedPayload || payload, toolName);
   if (typedShape) {
     return { verdict: 'allow', class: typedShape.class, reason: typedShape.reason };
   }
@@ -2500,7 +2713,7 @@ function _classifyUnscoped(payload, opts) {
   // below (exact keys, fail closed on schema drift, plan 386-25), as do the
   // six brain_* names (the replay matrix is unchanged). After 3c so a
   // navigator release still wins on normalize_framework_name.
-  if (!_hasTypedArm(_typedToolBase(toolName))) {
+  if (methodStep || !_hasTypedArm(_typedToolBase(toolName), payload, toolName)) {
     const generic = _genericContentVerdict(payload, opts);
     if (generic) return generic;
   }
@@ -2664,6 +2877,7 @@ module.exports = {
   _proveKnownToolShape: _proveKnownToolShape,
   _proveTypedReadShape: _proveTypedReadShape,
   TYPED_READ_TOOLS: TYPED_READ_TOOLS,
+  _resetMethodPinForTest: _resetMethodPinForTest,
   _theoToolClass: _theoToolClass,
   _genericContentVerdict: _genericContentVerdict,
   _shapedArmVerdict: _shapedArmVerdict,

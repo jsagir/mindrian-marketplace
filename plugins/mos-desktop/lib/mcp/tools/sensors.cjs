@@ -466,6 +466,39 @@ function resolveNextMoveCore(sessionId, roomDir, section, opts) {
 }
 
 /**
+ * recipeStepLine(methodContext) -> string|null. Phase 409 P8: the first step of an offered Theo recipe as one short
+ * plain line. Read the recipe line up to the approval tag, then use the Step 1 line verbatim.
+ * Theo's offer and the local composer use the same line format. Return null if either line is missing.
+ */
+function recipeStepLine(mc) {
+  if (!mc || typeof mc !== 'object' || mc.kind !== 'recipe_offer' || !Array.isArray(mc.say)) return null;
+  const head = typeof mc.say[0] === 'string' ? mc.say[0] : '';
+  const cut = head.indexOf(' ('); // 2026-12-13 compact recipe line: "Theo's X recipe (PwS-approved)."
+  if (!head.startsWith("Theo's ") || cut === -1) return null;
+  const step = mc.say.find((l) => typeof l === 'string' && /^Step 1: /.test(l));
+  if (!step) return null;
+  return 'Begin ' + head.slice(0, cut) + '. ' + step;
+}
+
+/**
+ * recipeOfferMove(methodContext, resolved) -> the next-move fields of the reply. Phase 409 P8 (2026-12-12): with a
+ * recipe_offer method_context, next_move is the recipe's first step (recipeStepLine), next_move_source is
+ * 'theo_recipe_offer', and the resolved move is kept whole as next_move_after; next_move_reason, nest_source,
+ * nest_section and reason_detail stay with the resolved move inside next_move_after. Any other case returns
+ * `resolved` unchanged, so the reply without an offer is byte-identical.
+ */
+function recipeOfferMove(mc, resolved) {
+  const line = recipeStepLine(mc);
+  if (!line) return resolved;
+  const after = Object.assign({ next_move: resolved.next_move, next_move_source: resolved.next_move_source },
+    resolved.next_move_reason ? { next_move_reason: resolved.next_move_reason } : {},
+    resolved.nest_source ? { nest_source: resolved.nest_source } : {},
+    resolved.nest_section ? { nest_section: resolved.nest_section } : {},
+    resolved.reason_detail ? { reason_detail: resolved.reason_detail } : {});
+  return { next_move: line, next_move_source: 'theo_recipe_offer', next_move_after: after };
+}
+
+/**
  * detectClientCapabilities -- a one-line delegate to the one shared ruling,
  * gateRender.detectGateCapabilities (lib/mcp/gate-render.cjs, navigator
  * ruling 2026-10-02: a Claude host surface gets the card; a recognized
@@ -504,16 +537,19 @@ function register(server, ctx) {
       // write leg inside adaptChainToRunInput cannot fire and this tool's
       // declared "no write of any kind" (fence 5) stays literally true.
       // Degrades to null (omit-when-absent) on any error; never throws into
-      // the caller. One Brain call per pull, on the top pick only --
-      // reach_candidates deliberately is NOT wired (fanning the call across
-      // the whole candidate set would multiply wire cost by reach breadth
-      // for no additional first-offer value).
+      // the caller. At most three Brain calls per pull: recommend_chain on
+      // the top pick, then at most two method reads in parallel; a fallback
+      // after a failed offer attempt reads only the cache (Phase 409 P6b).
+      // recommend_chain runs on the top pick only: reach_candidates
+      // deliberately is NOT wired (fanning the call across the whole
+      // candidate set would multiply wire cost by reach breadth for no
+      // additional first-offer value).
       //
       // Phase 254 (COMP-01): this call is enumerated in
       // lib/mcp/brain-composition-census.cjs as the 'suggest_next
       // (chainOfferForReach)' reaching site -- reaches_brain: true, belt:
-      // 'callTool', bound_ms: 20000 (the Brain client module's default
-      // BRAIN_REQUEST_TIMEOUT_MS, no override on this path). D-01
+      // 'callTool', bound_ms: 40000 (session init plus one tools/call, each
+      // under the Brain client module's BRAIN_REQUEST_TIMEOUT_MS). D-01
       // (254-CONTEXT.md) ratified this as SHIPPED, released behaviour. This
       // module still deliberately does NOT require the Brain client module directly
       // and never calls the availability guard itself (see the module
@@ -527,12 +563,28 @@ function register(server, ctx) {
         chainOffer = null;
       }
 
+      // Phase 409 P6b (409-DESIGN.md r5, Section 8): the Theo recipe offer for the goal job, else the method step
+      // of the chain's first framework. Census row 'suggest_next (methodContextForPull)'. It sits behind the same
+      // gate as chainOfferForReach in the chain recommender. Null (the key omitted) on no pin, no match or no
+      // served part, so the reply stays byte-identical.
+      const goalJob = goalJobFor(roomDir);
+      let methodContext = null;
+      try {
+        methodContext = await chainRecommender.methodContextForPull({ roomDir: roomDir, goalJob: goalJob || null, chainOffer: chainOffer });
+      } catch (_e) {
+        methodContext = null;
+      }
+
       // Phase 369.25 plan 21 (FBRIEF-03): the move for the active nest, composed by the one function the engine and
       // BRIEF.md also call. `suggestion` stays the sensor reach it was composed beside.
       let intentJobIds = [];
       try { intentJobIds = require('../../core/intent/job-match.cjs').matchJobs(user_text).ids; } catch (_e) { intentJobIds = []; }
-      const nextMovePull = resolveNextMove(sessionId, roomDir, section, { jobIds: intentJobIds });
+      const resolvedMove = resolveNextMove(sessionId, roomDir, section, { jobIds: intentJobIds });
+      // Phase 409 P8 (2026-12-12, CTO decision): one next step, not two. A Theo recipe offer is the next step; the
+      // move resolved above is kept as next_move_after, to give after the recipe step.
+      const nextMovePull = recipeOfferMove(methodContext, resolvedMove);
       const faceMove = nextMovePull.next_move_source === 'feyminto_face';
+      const offerMove = nextMovePull.next_move_source === 'theo_recipe_offer';
 
       return textResponse({
         ok: true,
@@ -541,12 +593,14 @@ function register(server, ctx) {
         next_move: nextMovePull.next_move,
         next_move_source: nextMovePull.next_move_source,
         next_move_reason: nextMovePull.next_move_reason || undefined,
+        // Phase 409 P8: the resolved move, kept when a recipe offer takes next_move. Omitted when absent.
+        next_move_after: nextMovePull.next_move_after || undefined,
         // Phase 400.4 plan 09 (QA-F2): where the nest came from, and why no move came back. Omitted when absent.
         nest_source: nextMovePull.nest_source || undefined,
         nest_section: nextMovePull.nest_section || undefined,
         reason_detail: nextMovePull.reason_detail || undefined,
         // Phase 395-05 (finding MA1): the goal job of the room and how the person sets or changes it. Omitted with no room.
-        goal_job: goalJobFor(roomDir),
+        goal_job: goalJob,
         // Phase 400 plan 08 (CY-03): the cause and effect domain of the room and how the person sets it. Omitted with no room.
         cause_effect: causeEffectFor(roomDir),
         // Phase 400 plan 11 (AX-01): the provisional reworded level test, only with MINDRIAN_LEVEL_WORDING=v2.
@@ -554,10 +608,13 @@ function register(server, ctx) {
         // Omit-when-absent, the same idiom note already uses, so the normal
         // payload is byte-unchanged and only a real fault adds a field.
         degraded: pull.degraded || undefined,
-        note: faceMove
-          ? "next_move is the move, from this nest's FeyMinto brief; suggestion is the sensor reach it was composed beside."
-          : (top ? undefined : 'No candidate reach fired for this pull.'),
+        note: offerMove
+          ? 'next_move is the first step of the Theo recipe in method_context: say its say lines in this turn. next_move_after is the move after it.'
+          : faceMove
+            ? "next_move is the move, from this nest's FeyMinto brief; suggestion is the sensor reach it was composed beside."
+            : (top ? undefined : 'No candidate reach fired for this pull.'),
         chain_offer: chainOffer || undefined,
+        method_context: methodContext || undefined,
       });
     }
   );
@@ -848,6 +905,9 @@ module.exports = {
     causeEffectFor,
     // QA-02 Q-26: exposed for tests/test-qa02-f-q26-moves-made.cjs.
     resolveNextMove,
+    // Phase 409 P8: exposed for tests/test-tr-tripwire.cjs (one next step).
+    recipeStepLine,
+    recipeOfferMove,
     // Phase 400.4 plan 09: exposed for tests/test-400.4-goal-job-nest.cjs.
     domainNoteFor,
     methodJobFor,

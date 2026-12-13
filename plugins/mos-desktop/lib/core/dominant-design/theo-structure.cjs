@@ -115,6 +115,56 @@ function _extractText(result) {
   return String(result);
 }
 
+// Phase 409 P3: the Theo method tools with their own classification arm.
+const METHOD_TOOLS = Object.freeze(['method_recipe', 'method_biases', 'method_claims']);
+
+/**
+ * _classifyMethodResult(toolName, result) -> a reason string or 'served'.
+ * Theo answer shapes: T/method-recipe.ts:293-319, method-biases.ts:295-304,
+ * method-claims.ts:393-396, 457-465 (Theo repo, src/mcp/content).
+ *   a non-empty `refusals` list -> unknown_framework for FRAMEWORK_NOT_FOUND
+ *     (method_recipe, method_biases) or METHOD_NOT_FOUND (method_claims),
+ *     refused for every other code
+ *   an `error` string (a tool error or a transport sentinel) -> refused
+ *   method_recipe: covered false or no recipe -> no_steps_in_canon
+ *   method_biases: covered false or found false -> no_steps_in_canon
+ *   method_claims: found false with no refusal -> refused
+ *   each tool's success shape -> served, malformed replies -> refused
+ * @param {string} toolName
+ * @param {object} result
+ * @returns {string}
+ */
+function _classifyMethodResult(toolName, result) {
+  const refusals = Array.isArray(result.refusals) ? result.refusals : null;
+  if (refusals && refusals.length > 0) {
+    const code = refusals[0] && typeof refusals[0].code === 'string' ? refusals[0].code : '';
+    const notFound = toolName === 'method_claims' ? 'METHOD_NOT_FOUND' : 'FRAMEWORK_NOT_FOUND';
+    return code === notFound ? 'unknown_framework' : 'refused';
+  }
+  if (result.refusals !== undefined && refusals === null) return 'refused';
+  if (result.error !== undefined || typeof result.text === 'string' || result.isError === true || result.degraded === true) return 'refused';
+  if (toolName === 'vocabulary_snapshot') {
+    return Number.isInteger(result.snapshot_version) &&
+      Array.isArray(result.recipes) && Array.isArray(result.biases) && Array.isArray(result.user_jobs)
+      ? 'served' : 'refused';
+  }
+  if (toolName === 'method_recipe') {
+    if (!Array.isArray(result.recipes) || typeof result.covered !== 'boolean') return 'refused';
+    if (!result.covered || result.recipes.length === 0) return 'no_steps_in_canon';
+    return result.recipes.every((recipe) => recipe && typeof recipe.recipe_id === 'string' && Array.isArray(recipe.steps))
+      ? 'served' : 'refused';
+  }
+  if (toolName === 'method_biases') {
+    if (!Array.isArray(result.targets) || !Array.isArray(result.vulnerabilities) ||
+        typeof result.covered !== 'boolean' || typeof result.found !== 'boolean') return 'refused';
+    if (!result.covered || !result.found) return 'no_steps_in_canon';
+    return typeof result.resolved_framework === 'string' && result.resolved_framework.length > 0 ? 'served' : 'refused';
+  }
+  return result.found === true && Array.isArray(result.claims) && result.resolvedMethod &&
+    typeof result.resolvedMethod.name === 'string' && result.resolvedMethod.name.length > 0
+    ? 'served' : 'refused';
+}
+
 /**
  * classifyCallResult(toolName, result) -> one of the reason strings, or
  * 'served'. Never throws. Classification order (D-16, T-361-22):
@@ -122,6 +172,8 @@ function _extractText(result) {
  *   {error: 'egress_blocked'}                -> egress_blocked
  *   text matches "Tool X not found"          -> not_served
  *   text matches -32602 (anything else)      -> shape_refused
+ *   method_recipe, method_biases,
+ *     method_claims, vocabulary_snapshot     -> _classifyMethodResult for objects
  *   a `refusals` key or another error string -> refused
  *   framework_step with no runnable steps    -> no_steps_in_canon
  *   case_story with no case (not an object,
@@ -141,6 +193,13 @@ function classifyCallResult(toolName, result) {
   const text = _extractText(result);
   if (NOT_FOUND_RE.test(text)) return 'not_served';
   if (SHAPE_REFUSED_RE.test(text)) return 'shape_refused';
+
+  // Phase 409 P3 (Theo readers, design Section 9; r2 5.2): the three method
+  // tools always send `refusals` (an empty list on success), so their arms run
+  // before the generic `refusals` test below.
+  if (METHOD_TOOLS.includes(toolName) || toolName === 'vocabulary_snapshot') {
+    return result && typeof result === 'object' && !Array.isArray(result) ? _classifyMethodResult(toolName, result) : 'refused';
+  }
 
   if (result && typeof result === 'object') {
     if (Object.prototype.hasOwnProperty.call(result, 'refusals')) return 'refused';
@@ -321,6 +380,7 @@ async function readDominantDesignStructure(opts) {
 module.exports = {
   HANDLE: HANDLE,
   TOOLS: TOOLS,
+  METHOD_TOOLS: METHOD_TOOLS,
   CALL_ARG_KEY: CALL_ARG_KEY,
   classifyCallResult: classifyCallResult,
   parseReferencePhases: parseReferencePhases,

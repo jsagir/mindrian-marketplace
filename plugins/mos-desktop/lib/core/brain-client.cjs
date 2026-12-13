@@ -420,13 +420,36 @@ function _recordGuardOutageBestEffort(toolName, mode) {
   }
 }
 
+// Phase 409 P3: the optional third argument of callTool. A non-negative
+// integer in opts[key] wins; else the env-driven default applies, as before.
+function _callOptInt(opts, key, fallbackFn) {
+  if (opts && typeof opts === 'object' && Number.isInteger(opts[key]) && opts[key] >= 0) return opts[key];
+  return fallbackFn();
+}
+
+// Phase 409 P3: the abort signal of one tools/call fetch when opts is given.
+// The timer starts when the fetch starts (design Section 9: the wire aborts
+// 8,000 ms after the tools/call fetch starts, not after the session init).
+function _callSignal(opts) {
+  const ms = (Number.isInteger(opts.timeoutMs) && opts.timeoutMs > 0) ? opts.timeoutMs : BRAIN_REQUEST_TIMEOUT_MS;
+  const timer = AbortSignal.timeout(ms);
+  if (opts.signal instanceof AbortSignal) return AbortSignal.any([timer, opts.signal]);
+  return timer;
+}
+
 /**
  * Call a Brain MCP tool via HTTP.
  * @param {string} toolName - e.g., 'brain_query', 'brain_search', 'brain_schema'
  * @param {object} args - tool arguments
+ * @param {object} [opts] - Phase 409 P3 (Theo readers, design Section 9): optional
+ *   { signal, retryMax, rateLimitRetries, timeoutMs }. With no opts the call is
+ *   byte for byte as before. With opts the tools/call fetch aborts on
+ *   opts.signal or on its own timer (opts.timeoutMs, else the default), and the
+ *   transport and rate-limit retry loops use the given maxima. The session init
+ *   is shared by every caller and keeps its own timer.
  * @returns {object|null} - result or null if unavailable
  */
-async function callTool(toolName, args) {
+async function callTool(toolName, args, opts) {
   // Quick 260819-c8j (WS-D2): the Part 8 in-process classify() belt at the
   // single dispatch seam every callTool() caller flows through. Placement is
   // load-bearing: it is the FIRST thing this function does (quick 261005-l8g
@@ -496,12 +519,16 @@ async function callTool(toolName, args) {
     // path below is byte-unchanged.
     // Plan 392-11 (P5): the room is resolved by session (CLAUDE_CODE_SESSION_ID
     // when the host exports it, the machine-global active room otherwise);
-    // the lexicon applies to the free-form tools as before, the status
-    // (unavailable blocks) and the scope apply to every tool on this belt.
+    // lexicon applies to free-form tools and the generic fallback of method
+    // reads. The room status and scope apply to every tool here.
     const callToolEgressRoom = _resolveEgressRoomDir();
+    const base = typeof toolName === 'string' ? toolName.split('__').at(-1) : '';
+    const needsRoom = callToolEgressGuard._isFreeFormTool(toolName) ||
+      callToolEgressGuard.TYPED_READ_TOOLS[base]?.genericFallback === true;
     const callToolEgressVerdict = callToolEgressGuard.classify(args, {
       toolName: toolName,
-      roomDir: (callToolEgressGuard._isFreeFormTool(toolName) && callToolEgressRoom.status === 'bound') ? callToolEgressRoom.roomDir : null,
+      wire: true,
+      roomDir: needsRoom && callToolEgressRoom.status === 'bound' ? callToolEgressRoom.roomDir : null,
       roomStatus: callToolEgressRoom.status,
       lexiconScope: callToolEgressRoom.lexicon_scope,
     });
@@ -577,7 +604,8 @@ async function callTool(toolName, args) {
     // null returns (after the budget instead of after one attempt), never
     // WHAT returns null, and never which statuses map to which sentinels
     // (247-02 do-not-widen note; 82 degradation tests key on this).
-    const retryMax = _retryMax();
+    const retryMax = _callOptInt(opts, 'retryMax', _retryMax);
+    const rateLimitRetryMax = _callOptInt(opts, 'rateLimitRetries', _rateLimitRetryMax);
     const baseMs = _retryBaseMs();
     // Phase 259 (TRUST-01): a SEPARATE counter from the loop's `attempt`,
     // so a 5xx blip earlier in this same callTool invocation cannot eat
@@ -590,7 +618,7 @@ async function callTool(toolName, args) {
       try {
         toolRes = await fetch(`${BRAIN_URL}/mcp`, {
           method: 'POST',
-          signal: AbortSignal.timeout(BRAIN_REQUEST_TIMEOUT_MS),
+          signal: (opts === undefined || opts === null) ? AbortSignal.timeout(BRAIN_REQUEST_TIMEOUT_MS) : _callSignal(opts),
           headers: {
             'Content-Type': 'application/json',
             'Accept': 'application/json, text/event-stream',
@@ -659,7 +687,7 @@ async function callTool(toolName, args) {
           // as the 403 block above consumes its own body (an un-drained
           // undici socket is a live libuv handle that asserts on Windows).
           try { await toolRes.arrayBuffer(); } catch (_e) { /* body already gone */ }
-          if (rlAttempt < _rateLimitRetryMax()) {
+          if (rlAttempt < rateLimitRetryMax) {
             const ceilingMsForWait = _rateLimitMaxWaitMs();
             const computedWaitMs = _rateLimitWaitMs(rlAttempt, retryAfterRaw, _rateLimitBaseMs());
             if (ceilingMsForWait !== null && computedWaitMs >= ceilingMsForWait) rlTruncated = true;
@@ -1894,33 +1922,12 @@ async function _composeTheoAsk(payload, question, deps, opts) {
     }
 
     // ORDER (392-10, D-05; quick 261212-r7t): Theo's pedagogical rank is
-    // authoritative. Each step is decorated BEFORE the sort with its rank
-    // (`rank`, else `step`, else null), its degree and its original chain
-    // index, so no post-sort position can leak into theo_rank. Ranked steps
-    // sort by rank ascending, then chain index: steps that share one rank
-    // keep Theo's order, and degree is never compared between ranked steps
-    // (Theo breaks a rank tie by stored PageRank, which the plugin does not
-    // receive). Unranked steps sort last by degree descending, then chain
-    // index. The index as the final key makes the order stable by
-    // construction.
-    const decorated = steps.map((s, idx) => {
-      const rank = (s && Number.isFinite(s.rank)) ? s.rank
-        : (s && Number.isFinite(s.step)) ? s.step
-          : null;
-      return { step: s, idx: idx, rank: rank, degree: (s && Number.isFinite(s.degree)) ? s.degree : NaN };
-    });
-    decorated.sort((a, b) => {
-      if (a.rank !== null && b.rank !== null) {
-        if (a.rank !== b.rank) return a.rank - b.rank;
-        return a.idx - b.idx;
-      }
-      if (a.rank === null && b.rank !== null) return 1;
-      if (a.rank !== null && b.rank === null) return -1;
-      const da = Number.isFinite(a.degree) ? a.degree : -Infinity;
-      const db = Number.isFinite(b.degree) ? b.degree : -Infinity;
-      if (da !== db) return db - da;
-      return a.idx - b.idx;
-    });
+    // authoritative; ranked steps by rank then chain index, unranked steps
+    // last by degree then chain index. 409-P4: the sort moved, unchanged, to
+    // the pure lib/core/theo-method-context.cjs _orderTheoSteps so that the
+    // method selection orders a chain the same way. Lazily required so this
+    // module's top-level require graph is unchanged.
+    const decorated = require('./theo-method-context.cjs')._orderTheoSteps(steps);
     // A rank shared by two or more steps takes the position tie-break: each
     // ranked step records its 0-based position inside its tie group (the
     // group is contiguous after the sort, in Theo's order).
@@ -1978,6 +1985,8 @@ async function _composeTheoAsk(payload, question, deps, opts) {
 
     const out = Object.assign({}, payload);
     delete out.query_terms;
+    // Phase 409 P5 (design Section 12): method_context is set only by the brain_ask shim, never copied from Theo.
+    delete out.method_context;
     out.directive = {
       guided: { questions: [], framework: (sortedOptions[0] && sortedOptions[0].framework) || null, stage: rung },
     };
@@ -2022,6 +2031,8 @@ async function _composeTheoAsk(payload, question, deps, opts) {
   } catch (_e) {
     const out = Object.assign({}, payload);
     delete out.query_terms;
+    // Phase 409 P5 (design Section 12): method_context is set only by the brain_ask shim, never copied from Theo.
+    delete out.method_context;
     out.directive = { guided: { questions: [], framework: null, stage: rung } };
     out.next_gate = { sub_shape: 'F.1', options: [] };
     out.grounding = stampWireFacts({
@@ -2757,6 +2768,216 @@ async function discoverStructure(frameworkName, opts) {
   return result;
 }
 
+// ----------------------------------------------------------------------------
+// Phase 409 P3 (Theo readers, design 409-DESIGN.md r5 Section 9): the four
+// method readers, their cache and their true bounds.
+//
+// WHAT CROSSES THE WIRE. A pinned recipe id or a canonical framework name, and
+// code constants (claim_type 'anatomy', limit 50). Never a goal job, a question
+// or a room word (Canon Part 8). Each reader proves its own payload with the
+// guard's _proveTypedReadShape first; no proof gives unknown_framework with
+// nothing sent, not even a session init. A name is mapped to the stored
+// canonical spelling of data/framework-names.json before the proof.
+//
+// BOUNDS. The tools/call fetch aborts 8,000 ms after it starts, or on the
+// caller's opts.signal; zero transport and zero rate-limit retries. The session
+// init is shared and keeps its own 20,000 ms timer. The caller races the whole
+// reader promise against its own wait; a read that ends after the wait still
+// fills the cache when its answer is clean.
+//
+// CACHE. One module map. Key: origin of BRAIN_URL, NUL, tool, NUL, canonical
+// JSON of the arguments. TTL 30 minutes, 64 keys, oldest out. Single flight per
+// key. Only served and no_steps_in_canon are stored. opts.cacheOnly: a miss
+// sends nothing and gives not_served (a read in flight is not joined).
+//
+// RESULT. { status, data, cached }. status is served or no_steps_in_canon
+// (clean), or one reason id of OWN_TEXT_REASONS
+// (lib/core/framework-recipe/steps.cjs). data is the parsed Theo object for a
+// clean status, else null.
+// ----------------------------------------------------------------------------
+const METHOD_READ_WIRE_MS = 8000;
+const METHOD_CACHE_TTL_MS = 30 * 60 * 1000;
+const METHOD_CACHE_MAX = 64;
+const METHOD_CLAIMS_TYPE = 'anatomy';
+const METHOD_CLAIMS_LIMIT = 50;
+const METHOD_CLEAN_STATUSES = Object.freeze(['served', 'no_steps_in_canon']);
+
+const _methodCache = new Map(); // key -> { value: {status, data}, storedAt }
+const _methodInFlight = new Map(); // key -> Promise<{status, data}>
+
+function _methodCanonicalJson(v) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v === undefined ? null : v);
+  if (Array.isArray(v)) return '[' + v.map(_methodCanonicalJson).join(',') + ']';
+  const keys = Object.keys(v).filter((k) => v[k] !== undefined).sort();
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + _methodCanonicalJson(v[k])).join(',') + '}';
+}
+
+function _originOf(url) {
+  try {
+    return new URL(url).origin;
+  } catch (_e) {
+    return String(url);
+  }
+}
+
+/**
+ * The cache key of one method read. origin defaults to the configured Brain
+ * origin (scheme, host, port of MINDRIAN_BRAIN_URL or the default).
+ */
+function _methodCacheKey(tool, args, origin) {
+  return _originOf(origin === undefined ? BRAIN_URL : origin) + '\u0000' + tool + '\u0000' + _methodCanonicalJson(args || {});
+}
+
+function _methodNow(opts) {
+  if (opts && typeof opts.now === 'function') return opts.now();
+  if (opts && Number.isFinite(opts.now)) return opts.now;
+  return Date.now();
+}
+
+function _methodCacheGet(key, now) {
+  const hit = _methodCache.get(key);
+  if (!hit) return null;
+  if (now - hit.storedAt >= METHOD_CACHE_TTL_MS) {
+    _methodCache.delete(key);
+    return null;
+  }
+  return hit.value;
+}
+
+function _methodCacheStore(key, value, now) {
+  _methodCache.delete(key);
+  _methodCache.set(key, { value: value, storedAt: now });
+  while (_methodCache.size > METHOD_CACHE_MAX) {
+    _methodCache.delete(_methodCache.keys().next().value);
+  }
+}
+
+function _resetMethodCache() {
+  _methodCache.clear();
+  _methodInFlight.clear();
+}
+
+// Lowercase name -> the stored canonical spelling (framework_names first, then
+// curated_extras), read once from data/framework-names.json. An unreadable file
+// gives an empty map; the name then goes to the proof unchanged.
+let _canonicalSpellings;
+function _canonicalSpelling(name) {
+  if (typeof name !== 'string') return name;
+  if (_canonicalSpellings === undefined) {
+    _canonicalSpellings = new Map();
+    try {
+      const doc = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'data', 'framework-names.json'), 'utf8'));
+      [].concat(doc.framework_names || [], doc.curated_extras || []).forEach((n) => {
+        if (typeof n === 'string' && n.length > 0 && !_canonicalSpellings.has(n.toLowerCase())) {
+          _canonicalSpellings.set(n.toLowerCase(), n);
+        }
+      });
+    } catch (_e) {
+      // keep the empty map
+    }
+  }
+  return _canonicalSpellings.get(name.toLowerCase()) || name;
+}
+
+function _methodResult(status, data, cached) {
+  return { status: status, data: METHOD_CLEAN_STATUSES.indexOf(status) !== -1 ? data : null, cached: cached };
+}
+
+async function _methodWire(tool, args, opts) {
+  const classify = require('./dominant-design/theo-structure.cjs').classifyCallResult;
+  const signal = opts && opts.signal instanceof AbortSignal ? opts.signal : undefined;
+  let raw;
+  try {
+    raw = await callTool(tool, args, { signal: signal, retryMax: 0, rateLimitRetries: 0, timeoutMs: METHOD_READ_WIRE_MS });
+  } catch (_e) {
+    return { status: 'call_threw', data: null };
+  }
+  if (raw === null && signal && signal.aborted) return { status: 'theo_timeout', data: null };
+  let status;
+  try {
+    status = classify(tool, raw);
+  } catch (_e) {
+    status = 'call_threw';
+  }
+  return { status: status, data: raw };
+}
+
+async function _methodRead(tool, args, opts) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  let proven = null;
+  try {
+    proven = require('./part8-egress-guard.cjs')._proveTypedReadShape(args, tool);
+  } catch (_e) {
+    proven = null;
+  }
+  if (!proven) return _methodResult('unknown_framework', null, false);
+
+  const key = _methodCacheKey(tool, args);
+  const hit = _methodCacheGet(key, _methodNow(o));
+  if (hit) return _methodResult(hit.status, hit.data, true);
+  if (o.cacheOnly === true) return _methodResult('not_served', null, false);
+
+  let flight = _methodInFlight.get(key);
+  if (!flight) {
+    flight = _methodWire(tool, args, o).then((value) => {
+      if (METHOD_CLEAN_STATUSES.indexOf(value.status) !== -1) {
+        _methodCacheStore(key, { status: value.status, data: value.data }, _methodNow(o));
+      }
+      return value;
+    }).finally(() => {
+      if (_methodInFlight.get(key) === flight) _methodInFlight.delete(key);
+    });
+    _methodInFlight.set(key, flight);
+  }
+  const value = await flight;
+  return _methodResult(value.status, value.data, false);
+}
+
+function _isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+/**
+ * Theo `method_recipe`. arg is { recipe_id } (a pinned id) or { framework }.
+ * @param {{recipe_id?: string, framework?: string}} arg
+ * @param {{signal?: AbortSignal, cacheOnly?: boolean}} [opts]
+ * @returns {Promise<{status: string, data: object|null, cached: boolean}>}
+ */
+async function methodRecipe(arg, opts) {
+  if (!_isPlainObject(arg)) return _methodResult('unknown_framework', null, false);
+  const args = {};
+  Object.keys(arg).forEach((k) => {
+    args[k] = k === 'framework' ? _canonicalSpelling(arg[k]) : arg[k];
+  });
+  return _methodRead('method_recipe', args, opts);
+}
+
+/**
+ * Theo `method_biases` for one canonical framework name.
+ * @param {string} framework
+ * @param {{signal?: AbortSignal, cacheOnly?: boolean}} [opts]
+ */
+async function methodBiases(framework, opts) {
+  return _methodRead('method_biases', { framework: _canonicalSpelling(framework) }, opts);
+}
+
+/**
+ * Theo `method_claims` (anatomy claims) for one canonical method name.
+ * @param {string} method
+ * @param {{signal?: AbortSignal, cacheOnly?: boolean}} [opts]
+ */
+async function methodClaims(method, opts) {
+  return _methodRead('method_claims', { method: _canonicalSpelling(method), claim_type: METHOD_CLAIMS_TYPE, limit: METHOD_CLAIMS_LIMIT }, opts);
+}
+
+/**
+ * Theo `vocabulary_snapshot` (no arguments).
+ * @param {{signal?: AbortSignal, cacheOnly?: boolean}} [opts]
+ */
+async function vocabularySnapshot(opts) {
+  return _methodRead('vocabulary_snapshot', {}, opts);
+}
+
 /**
  * Loop-contract `orchestration_readiness` tool.
  *
@@ -3394,6 +3615,15 @@ module.exports = {
   normalizeFrameworkName,
   loopSearch,
   discoverStructure,
+  // Phase 409 P3 (Theo readers): the four method readers and their cache seams.
+  methodRecipe,
+  methodBiases,
+  methodClaims,
+  vocabularySnapshot,
+  _resetMethodCache,
+  _methodCacheKey,
+  _methodCacheKeys: function () { return Array.from(_methodCache.keys()); },
+  _methodCacheStoreForTest: _methodCacheStore,
   orchestrationReadiness,
   feedsIntoChains,
   // Quick 260819-c8j (WS-C1): recommend_chain is the seventh loop-contract

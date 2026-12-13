@@ -7,7 +7,7 @@
     {
       "role": "posture",
       "path": "data/command-registry.json",
-      "digest": "40ef548b1756f0d41bd7b2bd83e9252f1ed3c01c8d49f08fbd11a14d1909291b",
+      "digest": "ccd40a28160dcbab9bc63990777d8fea444b7807a5eea15839623e1d2b5aa080",
       "source_count": 114
     },
     {
@@ -54,12 +54,12 @@
     {
       "role": "cli_agent",
       "path": "agents/larry-extended.md",
-      "digest": "54a13cf7fdcfb71cf549e4e952fbfb47cf7d4761c1e0b6df7de4ed9f744d45ea"
+      "digest": "4f2c52b4bd4c045154cd8558f3400343c04b9bb99b7b19eeef9cf09a189e37be"
     },
     {
       "role": "personality_skill",
       "path": "skills/larry-personality/SKILL.md",
-      "digest": "7e9137f90ad82c7656d3b1bc002220577f3d60531df454753af67dcfdd3b1d62"
+      "digest": "b6ab0d1b54314b833e9f0caa844eaca77f46d06edcfbc11929794cf7b4919bcf"
     },
     {
       "role": "desktop_cowork_wire",
