@@ -1811,7 +1811,27 @@ function _projectGroundingRow(r) {
   if (r.kind === 'framework') {
     const name = _FW_ROW_STR(r.name, 128);
     if (!name) return null;
-    return { kind: 'framework', name, tier: _FW_ROW_STR(r.tier, 32), matched_via: _FW_ROW_STR(r.matched_via, 64) };
+    const out = { kind: 'framework', name, tier: _FW_ROW_STR(r.tier, 32), matched_via: _FW_ROW_STR(r.matched_via, 64) };
+    // Theo 2a0de3ca: bounded node fields (texts capped at 300 chars by Theo; re-capped here). Missing keys stay absent.
+    for (const k of ['definition', 'definition_from', 'core_principle', 'job']) {
+      const v = _FW_ROW_STR(r[k], 400);
+      if (v) out[k] = v;
+    }
+    for (const k of ['why', 'how', 'deliverables', 'sources']) {
+      if (Array.isArray(r[k])) {
+        const arr = r[k].map((x) => _FW_ROW_STR(x, 400)).filter(Boolean).slice(0, 12);
+        if (arr.length) out[k] = arr;
+      } else if (k === 'deliverables' && _FW_ROW_STR(r[k], 400)) {
+        out[k] = r[k];
+      }
+    }
+    if (r.read_next && typeof r.read_next === 'object' && !Array.isArray(r.read_next)) {
+      const fw = _FW_ROW_STR(r.read_next.framework, 128);
+      const tools = Array.isArray(r.read_next.tools)
+        ? r.read_next.tools.filter((t) => ['method_claims', 'method_recipe', 'framework_step'].includes(t)) : [];
+      if (fw || tools.length) out.read_next = Object.assign({}, fw ? { framework: fw } : {}, tools.length ? { tools } : {});
+    }
+    return out;
   }
   return { chapterId: r.chapterId, section: r.section, score: r.score, snippet: r.snippet };
 }
@@ -1835,7 +1855,9 @@ function _namedFrameworkMention(rows) {
   return tie ? null : first;
 }
 function _guidedDirective(chainChoice, named, rung) {
-  if (!named) return { questions: [], framework: chainChoice, stage: rung, framework_source: 'chain' };
+  // No named Framework row: the directive stays byte-identical to the pre-257be5f9 shape (THEO-CONSUMPTION rule 2,
+  // the Phase 407 old-build fixtures). framework_source and chain_framework appear only when a named row wins.
+  if (!named) return { questions: [], framework: chainChoice, stage: rung };
   const guided = { questions: [], framework: named, stage: rung, framework_source: 'named' };
   // The chain's own choice is kept beside it, never dropped (also in next_gate.options).
   if (chainChoice && chainChoice !== named) guided.chain_framework = chainChoice;
