@@ -1,3 +1,15 @@
+## [2.0.0-beta.111] - 2026-12-15
+
+This release brings Theo's claims about a method into Larry's answer.
+
+### Added
+- **Method claims with the method.** When you name a method, Theo's answer now carries up to five claims about it, the method owner's own claims first, each with the step it belongs to. If Theo is slow or has none, the answer comes without them and nothing else changes.
+- **Methods found by what you mean.** When Theo finds a method by its meaning instead of its name, Larry treats it as a lead, not a match: one sure match runs in the same turn, close matches come as one choice card, a method name Theo does not know gets a short "did you mean" list, and when Theo cannot search by meaning Larry claims no meaning match. A method you name still wins, nothing new leaves your machine, and `MINDRIAN_MEANING_DIRECTIVE=0` turns the sure-match step off. It takes effect when Theo's meaning search is on; older Theo answers keep their exact shape.
+
+### Changed
+- Theo's method list and the method snapshot are stamped at this version.
+- **The /m:os face panel stays in the plugin, for the Claude Code terminal.** It sends the framework name, the problem type and an optional short excerpt of your own words to Theo, and `/mos-words` turns the excerpt off. Desktop and Cowork do not draw it in this beta (Phase 380).
+
 ## [2.0.0-beta.109] - 2026-12-14
 
 This release makes Larry behave like MindrianOS, not only talk like it, and brings Theo's method content into his answers.

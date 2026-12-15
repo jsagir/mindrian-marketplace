@@ -1807,7 +1807,37 @@ function _plainObject(v) {
 // ({kind:'framework', name, tier, matched_via}) before the chunk rows. Projected by its own four named keys, each
 // type-checked and capped; any other row keeps the chunk projection. Before this the framework row became {}.
 const _FW_ROW_STR = (v, max) => (typeof v === 'string' && v.length > 0 && v.length <= max ? v : undefined);
+// 411 (design 2, 12): a meaning row (Theo hybrid search, matched_via 'meaning') is a lead, not a name the person
+// said. It is projected by bounded keys only; its match numbers never reach grounding. At most MEANING_ROWS_MAX.
+const MEANING_ROWS_MAX = 5;
+const MEANING_TEXT_MAX = 400;
+// The read_next filter of a framework row (name row and meaning row). Returns null when nothing survives.
+function _projectReadNextFramework(readNext) {
+  if (!(readNext && typeof readNext === 'object' && !Array.isArray(readNext))) return null;
+  const fw = _FW_ROW_STR(readNext.framework, 128);
+  const tools = Array.isArray(readNext.tools)
+    ? readNext.tools.filter((t) => ['method_claims', 'method_recipe', 'framework_step'].includes(t)) : [];
+  return (fw || tools.length) ? Object.assign({}, fw ? { framework: fw } : {}, tools.length ? { tools } : {}) : null;
+}
+function _copyMeaningTexts(r, out) {
+  for (const k of ['definition', 'definition_from', 'job']) {
+    const v = _FW_ROW_STR(r[k], MEANING_TEXT_MAX);
+    if (v) out[k] = v;
+  }
+}
 function _projectGroundingRow(r) {
+  if (r.kind === 'framework' && r.matched_via === 'meaning') {
+    const name = _FW_ROW_STR(r.name, 128);
+    if (!name) return null;
+    const out = { kind: 'framework', name };
+    const tier = _FW_ROW_STR(r.tier, 32);
+    if (tier) out.tier = tier;
+    out.matched_via = 'meaning';
+    _copyMeaningTexts(r, out);
+    const readNext = _projectReadNextFramework(r.read_next);
+    if (readNext) out.read_next = readNext;
+    return out;
+  }
   if (r.kind === 'framework') {
     const name = _FW_ROW_STR(r.name, 128);
     if (!name) return null;
@@ -1825,43 +1855,211 @@ function _projectGroundingRow(r) {
         out[k] = r[k];
       }
     }
+    const readNext = _projectReadNextFramework(r.read_next);
+    if (readNext) out.read_next = readNext;
+    return out;
+  }
+  if (r.kind === 'recipe') {
+    const name = _FW_ROW_STR(r.name, 128);
+    if (r.matched_via !== 'meaning' || !name) return null;
+    const out = { kind: 'recipe', name, matched_via: 'meaning' };
+    _copyMeaningTexts(r, out);
     if (r.read_next && typeof r.read_next === 'object' && !Array.isArray(r.read_next)) {
-      const fw = _FW_ROW_STR(r.read_next.framework, 128);
-      const tools = Array.isArray(r.read_next.tools)
-        ? r.read_next.tools.filter((t) => ['method_claims', 'method_recipe', 'framework_step'].includes(t)) : [];
-      if (fw || tools.length) out.read_next = Object.assign({}, fw ? { framework: fw } : {}, tools.length ? { tools } : {});
+      const readNext = {};
+      const recipeId = _FW_ROW_STR(r.read_next.recipe_id, 128);
+      if (recipeId) readNext.recipe_id = recipeId;
+      if (Array.isArray(r.read_next.tools) && r.read_next.tools.includes('method_recipe')) readNext.tools = ['method_recipe'];
+      if (Object.keys(readNext).length) out.read_next = readNext;
     }
     return out;
   }
-  return { chapterId: r.chapterId, section: r.section, score: r.score, snippet: r.snippet };
+  // 411 (design 2.3, A3): no kind keeps the chunk projection (today); any other unknown kind is dropped.
+  if (r.kind === undefined || r.kind === null) {
+    return { chapterId: r.chapterId, section: r.section, score: r.score, snippet: r.snippet };
+  }
+  return null;
+}
+// 411 (design 3, 6): the hybrid-only top-level keys Theo adds. Removed from the envelope on both compose paths;
+// search_mode and the raw rows stay (they exist today). grounding.meaning carries the one summary Larry needs.
+const HYBRID_TOP_KEYS = ['encoder', 'vector_unavailable', 'fusion', 'candidates', 'neighbours', 'neighbours_status', 'query_truncated', 'encoder_coverage'];
+const MEANING_CHOICES_MAX = 3;
+const NEXT_METHODS_MAX = 5;
+function _isMeaningRaw(r) {
+  return !!(_plainObject(r) && r.matched_via === 'meaning' && (r.kind === 'framework' || r.kind === 'recipe')
+    && _FW_ROW_STR(r.name, 128));
+}
+function _isNamedRaw(r) {
+  return !!(_plainObject(r) && r.kind === 'framework' && r.matched_via !== 'meaning' && _FW_ROW_STR(r.name, 128));
+}
+// Design 3.3 rules 2 to 4 on M[0] against the other meaning rows (rule 1, no named row, is the caller's check).
+function _confidentPick(M) {
+  try {
+    const match = _plainObject(M[0].match) || {};
+    const top = { vector: _plainObject(match.vector), fulltext: _plainObject(match.fulltext) };
+    for (const src of ['vector', 'fulltext']) {
+      const m = top[src];
+      if (!m) return false;
+      if (!(Number.isInteger(m.rank) && m.rank === 1)) return false;
+      if (!(typeof m.score === 'number' && Number.isFinite(m.score))) return false;
+      if (m.anchor_status === 'draft') return false;
+      for (const other of M.slice(1)) {
+        const om = other && _plainObject(other.match);
+        const os = om && _plainObject(om[src]);
+        // A null source or a non-finite score on another row counts as no score: it never blocks.
+        if (os && typeof os.score === 'number' && Number.isFinite(os.score) && !(m.score > os.score)) return false;
+      }
+    }
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+// Design 3.5: next methods from Theo's own neighbour groups of the pick (no extra wire call).
+function _nextMethods(neighbours, pick) {
+  if (!Array.isArray(neighbours) || !pick) return [];
+  const vias = pick.kind === 'recipe' ? ['FIRST_STEP'] : ['FEEDS_INTO', 'NEXT_IN_RECIPE'];
+  const out = [];
+  for (const g of neighbours) {
+    if (!_plainObject(g) || g.of !== pick.name || g.direction !== 'out' || !Array.isArray(g.names)) continue;
+    if (!vias.includes(g.via)) continue;
+    for (const n of g.names) {
+      const name = _FW_ROW_STR(n, 128);
+      if (!name || name === pick.name || out.includes(name)) continue;
+      out.push(name);
+    }
+  }
+  return out.slice(0, NEXT_METHODS_MAX);
+}
+// Design 3.1 to 3.5. Null means no grounding.meaning key (a lexical answer stays byte-identical). Never throws.
+function _meaningBlock(payload) {
+  try {
+    if (!payload || typeof payload !== 'object') return null;
+    const fallback = payload.search_mode === 'lexical' && _plainObject(payload.vector_unavailable) !== null;
+    if (payload.search_mode !== 'hybrid' && !fallback) return null;
+    if (fallback) return { search_mode: 'lexical' };
+    const rows = Array.isArray(payload.rows) ? payload.rows : [];
+    const named = rows.filter(_isNamedRaw);
+    const M = rows.filter(_isMeaningRaw).slice(0, MEANING_ROWS_MAX);
+    // A named method is never shadowed by a lead: no pick, no choices, no next methods.
+    if (named.length >= 1) return { search_mode: 'hybrid' };
+    if (M.length === 0) return { search_mode: 'hybrid', pick: null };
+    const pick = { kind: M[0].kind, name: M[0].name, confident: _confidentPick(M) };
+    if (pick.kind === 'recipe') {
+      const recipeId = _FW_ROW_STR(M[0].read_next && M[0].read_next.recipe_id, 128);
+      if (recipeId) pick.recipe_id = recipeId;
+    }
+    const block = { search_mode: 'hybrid', pick };
+    if (pick.confident === false && M.length >= 2) {
+      block.choices = M.slice(0, MEANING_CHOICES_MAX).map((r) => ({ kind: r.kind, name: r.name }));
+    }
+    const next = _nextMethods(payload.neighbours, pick);
+    if (next.length >= 1) block.next_methods = next;
+    return block;
+  } catch (_e) {
+    return null;
+  }
+}
+// 2026-12-14: the named Framework row carries its method claims (Theo method_claims), owner claims first.
+// Only the framework name Theo itself returned goes on the wire (typed read, Part 8 guard). Bounded: one
+// framework, at most FW_CLAIMS_MAX claims, text capped, FW_CLAIMS_WAIT_MS wait. Any miss leaves the row unchanged.
+const FW_CLAIMS_MAX = 5;
+const FW_CLAIMS_WAIT_MS = 2500;
+function _projectFrameworkClaims(data) {
+  const list = data && Array.isArray(data.claims) ? data.claims : [];
+  const rows = [];
+  for (const c of list) {
+    if (!c || typeof c !== 'object') continue;
+    const a = c.anatomy && typeof c.anatomy === 'object' ? c.anatomy : {};
+    const text = _FW_ROW_STR(a.claim_text, 300);
+    if (!text) continue;
+    const owner = c.provenance_tier === 'owner' || c.basis === 'owner-directed';
+    const row = { text, from: owner ? 'owner' : 'source' };
+    const kind = _FW_ROW_STR(a.knowledge_type, 32);
+    if (kind) row.kind = kind;
+    const step = _FW_ROW_STR(a.step_ref, 200);
+    if (step) row.step = step;
+    const status = _FW_ROW_STR(c.reviewStatus, 32);
+    if (status) row.status = status;
+    rows.push(row);
+  }
+  rows.sort((x, y) => (x.from === y.from ? 0 : x.from === 'owner' ? -1 : 1));
+  return rows.slice(0, FW_CLAIMS_MAX);
+}
+// 411 (design 5): the target is the first named framework row; else, when a sure meaning pick took the
+// directive, the meaning row of that name; else no read. A lead alone never gets a claims read.
+function _claimsTarget(envelope) {
+  const rows = envelope && envelope.grounding && Array.isArray(envelope.grounding.rows) ? envelope.grounding.rows : null;
+  if (!rows) return null;
+  const named = rows.find((r) => r && r.kind === 'framework' && r.matched_via !== 'meaning');
+  if (named) return named;
+  const guided = envelope.directive && envelope.directive.guided;
+  if (!guided || guided.framework_source !== 'meaning' || typeof guided.framework !== 'string') return null;
+  return rows.find((r) => r && r.kind === 'framework' && r.matched_via === 'meaning' && r.name === guided.framework) || null;
+}
+async function _attachFrameworkClaims(envelope, deps) {
+  const fw = _claimsTarget(envelope);
+  if (!fw) return envelope;
+  const read = (deps && deps.methodClaims) || methodClaims;
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer = null;
+  try {
+    const res = await Promise.race([
+      read(fw.name, ctl ? { signal: ctl.signal } : {}),
+      new Promise((resolve) => { timer = setTimeout(() => { if (ctl) ctl.abort(); resolve(null); }, FW_CLAIMS_WAIT_MS); }),
+    ]);
+    if (res && res.status === 'served') {
+      const claims = _projectFrameworkClaims(res.data);
+      if (claims.length) fw.claims = claims;
+    }
+  } catch (_e) {
+    // a failed claims read never changes the answer
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  return envelope;
 }
 function _projectGroundingRows(rows) {
-  return Array.isArray(rows)
-    ? rows
-        .filter((r) => r && typeof r === 'object')
-        .map(_projectGroundingRow)
-        .filter(Boolean)
-    : [];
+  if (!Array.isArray(rows)) return [];
+  // 411 (design 2.4): at most MEANING_ROWS_MAX meaning rows (both kinds), in input order; every other row passes.
+  let meaningKept = 0;
+  return rows
+    .filter((r) => r && typeof r === 'object')
+    .map(_projectGroundingRow)
+    .filter(Boolean)
+    .filter((r) => r.matched_via !== 'meaning' || ++meaningKept <= MEANING_ROWS_MAX);
 }
 
 // Quick 261213-dnf: a Framework the person names wins directive.guided.framework over the chain's
 // rank-1 step. Theo orders the framework rows longest match first, so the first one is the mention.
 // Two different names that tie at that longest length are ambiguous: the chain choice stays.
+// 411 (design 4.1): a meaning row is a lead, never a mention, and never makes a tie.
 function _namedFrameworkMention(rows) {
-  const fw = _projectGroundingRows(rows).filter((r) => r.kind === 'framework');
+  const fw = _projectGroundingRows(rows).filter((r) => r.kind === 'framework' && r.matched_via !== 'meaning');
   if (fw.length === 0) return null;
   const first = fw[0].name;
   const tie = fw.slice(1).some((r) => r.name !== first && r.name.length === first.length);
   return tie ? null : first;
 }
-function _guidedDirective(chainChoice, named, rung) {
-  // No named Framework row: the directive stays byte-identical to the pre-257be5f9 shape (THEO-CONSUMPTION rule 2,
-  // the Phase 407 old-build fixtures). framework_source and chain_framework appear only when a named row wins.
-  if (!named) return { questions: [], framework: chainChoice, stage: rung };
-  const guided = { questions: [], framework: named, stage: rung, framework_source: 'named' };
-  // The chain's own choice is kept beside it, never dropped (also in next_gate.options).
-  if (chainChoice && chainChoice !== named) guided.chain_framework = chainChoice;
-  return guided;
+function _guidedDirective(chainChoice, named, rung, meaning, allowMeaning) {
+  // 1. A named Framework row wins.
+  if (named) {
+    const guided = { questions: [], framework: named, stage: rung, framework_source: 'named' };
+    // The chain's own choice is kept beside it, never dropped (also in next_gate.options).
+    if (chainChoice && chainChoice !== named) guided.chain_framework = chainChoice;
+    return guided;
+  }
+  // 2. 411 (design 4.2): on the person's own ask only (allowMeaning), a sure framework pick takes the directive.
+  // A recipe pick never does.
+  const pick = allowMeaning === true && meaning && typeof meaning === 'object' ? meaning.pick : null;
+  if (pick && typeof pick === 'object' && pick.kind === 'framework' && pick.confident === true
+    && typeof pick.name === 'string' && pick.name.length > 0) {
+    const guided = { questions: [], framework: pick.name, stage: rung, framework_source: 'meaning' };
+    if (typeof chainChoice === 'string' && chainChoice !== pick.name) guided.chain_framework = chainChoice;
+    return guided;
+  }
+  // 3. Else the directive stays byte-identical to the pre-257be5f9 shape (THEO-CONSUMPTION rule 2,
+  // the Phase 407 old-build fixtures): no source key.
+  return { questions: [], framework: chainChoice, stage: rung };
 }
 
 async function _composeTheoAsk(payload, question, deps, opts) {
@@ -1918,6 +2116,10 @@ async function _composeTheoAsk(payload, question, deps, opts) {
   // D-04: Theo declares the grounding order on the brain_ask payload
   // ('lexical' | 'shape_boosted'); shown as declared, 'lexical' when absent.
   const payloadGroundingOrder = (payload && typeof payload.grounding_order === 'string') ? payload.grounding_order : null;
+  // 411 (design 3): computed from the RAW payload rows, once, so both paths carry the same block.
+  const meaningBlock = _meaningBlock(payload);
+  // 411 (design 4.3): only the brain_ask shim opts in; MINDRIAN_MEANING_DIRECTIVE=0 is the off switch (read per call).
+  const allowMeaning = !!(opts && opts.meaningDirective === true) && process.env.MINDRIAN_MEANING_DIRECTIVE !== '0';
 
   try {
     let chainRes = null;
@@ -2040,8 +2242,10 @@ async function _composeTheoAsk(payload, question, deps, opts) {
     delete out.query_terms;
     // Phase 409 P5 (design Section 12): method_context is set only by the brain_ask shim, never copied from Theo.
     delete out.method_context;
+    // 411 (design 6): the hybrid-only top-level keys never reach the envelope.
+    for (const k of HYBRID_TOP_KEYS) delete out[k];
     out.directive = {
-      guided: _guidedDirective((sortedOptions[0] && sortedOptions[0].framework) || null, _namedFrameworkMention(payload.rows), rung),
+      guided: _guidedDirective((sortedOptions[0] && sortedOptions[0].framework) || null, _namedFrameworkMention(payload.rows), rung, meaningBlock, allowMeaning),
     };
     out.next_gate = { sub_shape: 'F.1', options: sortedOptions };
     const grounding = {
@@ -2079,6 +2283,8 @@ async function _composeTheoAsk(payload, question, deps, opts) {
       const chainWords = additive.chainTierWords(chainRes && chainRes.chain_tier, steps);
       if (chainWords !== null) grounding.chain_tier_words = chainWords;
     }
+    // 411 (design 3.6): after option_order and the chain keys, before shape_source and lexicon_scope.
+    if (meaningBlock !== null) grounding.meaning = meaningBlock;
     out.grounding = stampWireFacts(grounding);
     return out;
   } catch (_e) {
@@ -2086,9 +2292,10 @@ async function _composeTheoAsk(payload, question, deps, opts) {
     delete out.query_terms;
     // Phase 409 P5 (design Section 12): method_context is set only by the brain_ask shim, never copied from Theo.
     delete out.method_context;
-    out.directive = { guided: _guidedDirective(null, _namedFrameworkMention(payload && payload.rows), rung) };
+    for (const k of HYBRID_TOP_KEYS) delete out[k];
+    out.directive = { guided: _guidedDirective(null, _namedFrameworkMention(payload && payload.rows), rung, meaningBlock, allowMeaning) };
     out.next_gate = { sub_shape: 'F.1', options: [] };
-    out.grounding = stampWireFacts({
+    const grounding = {
       source: 'theo',
       answer_mode: payload.answer_mode,
       rows: _projectGroundingRows(payload.rows),
@@ -2103,7 +2310,9 @@ async function _composeTheoAsk(payload, question, deps, opts) {
       chain_status: 'unreachable',
       confidence_source: 'theo_rank_blend',
       option_order: 'theo_rank',
-    });
+    };
+    if (meaningBlock !== null) grounding.meaning = meaningBlock;
+    out.grounding = stampWireFacts(grounding);
     return out;
   }
 }
@@ -2149,9 +2358,11 @@ async function _composeTheoAsk(payload, question, deps, opts) {
  * ('session' | 'machine_global', plan 392-11).
  *
  * @param {string} question
- * @param {{problem_type?: string, shape?: object}} [opts] - opts.problem_type
+ * @param {{problem_type?: string, shape?: object, meaningDirective?: boolean}} [opts] - opts.problem_type
  *   is a THEO_RUNG_SET member (UnDefined/IllDefined/WellDefined/Wicked) or
- *   ignored; opts.shape is a shape packet built by buildShapePacket
+ *   ignored; opts.shape is a shape packet built by buildShapePacket;
+ *   opts.meaningDirective: true lets a sure meaning pick steer the
+ *   directive; local only, never sent (plan 411-05, design 4.3)
  * @returns {Promise<object|null>}
  */
 async function ask(question, opts) {
@@ -2200,9 +2411,11 @@ async function ask(question, opts) {
       shapeOnWire: wire.shape !== null,
       shapeSource: wire.shape_source,
       lexiconScope: wire.lexicon_scope,
+      meaningDirective: !!(opts && opts.meaningDirective === true),
     };
-    if (pasteCut.cut > 0) return _withPasteCutDisclosure(await _composeTheoAsk(raw, question, undefined, composeOpts), 'brain_ask', pasteCut.cut);
-    return _composeTheoAsk(raw, question, undefined, composeOpts);
+    const composed = await _attachFrameworkClaims(await _composeTheoAsk(raw, question, undefined, composeOpts));
+    if (pasteCut.cut > 0) return _withPasteCutDisclosure(composed, 'brain_ask', pasteCut.cut);
+    return composed;
   }
   return _withPasteCutDisclosure(raw, 'brain_ask', pasteCut.cut);
 }
@@ -3723,6 +3936,8 @@ module.exports = {
     // and the widened askOp recognizer, both offline-drivable with zero
     // network (see tests/test-339-theo-ask-compose.cjs).
     _composeTheoAsk,
+    _attachFrameworkClaims,
+    _projectFrameworkClaims,
     _normalizeAskOpResult,
     // Phase 392-10 (D-03, D-05) test surface: the documented confidence
     // blend and the coverage_label derivation (tests/test-396-compose-envelope.cjs).
