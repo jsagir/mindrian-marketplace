@@ -601,6 +601,105 @@ function _theoReachAllowed() {
   return !!brainClient && typeof brainClient.isAvailable === 'function' && !!brainClient.isAvailable();
 }
 
+// Phase 412 plan 15: the job scope of the chain offer, {job_id, job_source}, or null. Read once, in a try.
+function _jobScopeOf(o) {
+  try {
+    const js = o.jobScope;
+    if (!js || typeof js !== 'object' || typeof js.job_id !== 'string' || js.job_id.length === 0) return null;
+    return { job_id: js.job_id, job_source: typeof js.job_source === 'string' ? js.job_source : null };
+  } catch (_e) {
+    return null;
+  }
+}
+
+// Phase 412 plan 15 (design 5.4): the nest block narrowed with THEO_NEST_KEYS, its job_match with
+// THEO_JOB_MATCH_KEYS, each by_step row with THEO_BY_STEP_KEYS and each statement with THEO_STATEMENT_KEYS. The
+// counts and request_id are never copied (rule 8). Null when Theo sent no nest object.
+function _narrowNest(additive, raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const nest = additive.pickNamedKeys(raw, additive.THEO_NEST_KEYS);
+  if (raw.job_match && typeof raw.job_match === 'object' && !Array.isArray(raw.job_match)) {
+    const jm = additive.pickNamedKeys(raw.job_match, additive.THEO_JOB_MATCH_KEYS);
+    if (Array.isArray(raw.job_match.by_step)) {
+      jm.by_step = raw.job_match.by_step.filter((r) => r && typeof r === 'object' && !Array.isArray(r)).map((r) => {
+        const row = additive.pickNamedKeys(r, additive.THEO_BY_STEP_KEYS);
+        if (r.statement && typeof r.statement === 'object' && !Array.isArray(r.statement)) {
+          row.statement = additive.pickNamedKeys(r.statement, additive.THEO_STATEMENT_KEYS);
+        } else {
+          delete row.statement;
+        }
+        return row;
+      });
+    } else {
+      delete jm.by_step;
+    }
+    nest.job_match = jm;
+  } else {
+    delete nest.job_match;
+  }
+  return Object.keys(nest).length > 0 ? nest : null;
+}
+
+// The plain label of a job (the job vocabulary summary through section-registry jobOffer), without a final period.
+// The same rule as the Theo face (lib/core/feyminto/theo-face.cjs jobLabel). An unknown id gives the id.
+function _jobLabel(jobId) {
+  let label = jobId;
+  try {
+    const offer = require('../core/section-registry.cjs').jobOffer(jobId);
+    if (offer && typeof offer.label === 'string' && offer.label.length > 0) label = offer.label;
+  } catch (_e) {
+    label = jobId;
+  }
+  return String(label).replace(/\.$/, '');
+}
+
+// Phase 412 plan 15 Codex M1 (JOBK-16, Part 12): the job-fit words carry no digit. A framework name or a job label
+// can hold one ("5 Whys", "the next 90 days", "Hughes 1983"); the display copy drops a parenthetical that holds a
+// digit, spells a whole number below one hundred as a word and drops any other digit run. The recommendation and the
+// job pick are untouched; only the words Larry says change.
+const _SMALL = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven',
+  'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen'];
+const _TENS = ['', '', 'twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety'];
+function _numberWord(n) {
+  if (n < 20) return _SMALL[n];
+  const t = Math.floor(n / 10);
+  const u = n % 10;
+  return u === 0 ? _TENS[t] : _TENS[t] + '-' + _SMALL[u];
+}
+function _digitFree(text) {
+  let out = String(text).replace(/\s*\([^()]*\d[^()]*\)/g, '');
+  out = out.replace(/\b(\d{1,2})\b/g, (m, d, offset) => {
+    const w = _numberWord(Number(d));
+    return offset === 0 ? w.charAt(0).toUpperCase() + w.slice(1) : w;
+  });
+  out = out.replace(/\s*\d+\s*/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  return out;
+}
+
+// Phase 412 plan 15 (D-06, design 5.7): one JOB_FIT_WORDS clause for each chain step whose by_step row has words
+// (serves_job), in Theo's chain order (Codex m1: the chain sets the order, never the order of the by_step rows); no
+// sort (design 2, no second ranker). A row names its step; a row with no step name falls back to its position.
+// {framework} is the framework of the step; {job_label} is the plain label of the job. job_fit none and
+// statement_fit give no words. No wording literal lives in this file.
+function _jobFitWords(additive, nest, chain, jobId) {
+  const out = [];
+  const rows = nest && nest.job_match && Array.isArray(nest.job_match.by_step) ? nest.job_match.by_step : [];
+  const steps = Array.isArray(chain) ? chain : [];
+  const label = _digitFree(_jobLabel(jobId));
+  steps.forEach((step, i) => {
+    if (!step || typeof step !== 'object') return;
+    let row = rows.find((r) => r && typeof r === 'object' && r.step !== undefined && r.step === step.step);
+    if (!row && rows[i] && typeof rows[i] === 'object' && rows[i].step === undefined) row = rows[i];
+    if (!row) return;
+    const template = Object.prototype.hasOwnProperty.call(additive.JOB_FIT_WORDS, row.job_fit) ? additive.JOB_FIT_WORDS[row.job_fit] : null;
+    if (typeof template !== 'string') return;
+    const framework = typeof step.framework === 'string' && step.framework.length > 0 ? _digitFree(step.framework) : null;
+    if (!framework) return;
+    out.push(template.replace('{framework}', framework).replace('{job_label}', label));
+  });
+  return out;
+}
+
 async function chainOfferForReach(reach, opts) {
   const o = (opts && typeof opts === 'object') ? opts : {};
   let problemType;
@@ -623,7 +722,28 @@ async function chainOfferForReach(reach, opts) {
       return _disclosureOffer(problemType, 'brain_unavailable');
     }
 
-    const result = await brainClient.recommendChain(problemType);
+    // Phase 412 plan 15 (design 5.5, JOBK-09 suggest half): with a job scope, the scoped call goes first and a nest
+    // mismatch or refusal gets exactly one unscoped call (theo-ask scopedWithFallback, the one fallback rule). One
+    // prov goes back through opts.onScope per pull: the callTool record of the scoped call, with the fallback code as
+    // its reason when the fallback ran. Without a job scope the call is recommendChain(problemType), as before.
+    const jobScope = _jobScopeOf(o);
+    let result;
+    if (jobScope) {
+      let prov = null;
+      const ran = await require('../core/feyminto/theo-ask.cjs').scopedWithFallback(
+        () => brainClient.recommendChain(problemType, undefined, { jobScope: jobScope, onScope: (p) => { prov = p; } }),
+        () => brainClient.recommendChain(problemType)
+      );
+      result = ran.result;
+      const merged = ran.fallback
+        ? Object.assign({}, (prov && typeof prov === 'object') ? prov : {}, { reason: ran.fallback })
+        : prov;
+      if (typeof o.onScope === 'function' && merged) {
+        try { o.onScope(merged); } catch (_e) { /* the caller's record is optional */ }
+      }
+    } else {
+      result = await brainClient.recommendChain(problemType);
+    }
     const note = _noteForCallToolResult(result);
     if (note !== null) {
       return _disclosureOffer(problemType, note);
@@ -649,6 +769,14 @@ async function chainOfferForReach(reach, opts) {
     Object.assign(offer, additive.pickNamedKeys(result, additive.THEO_CHAIN_ADDITIVE_KEYS));
     const chainWords = additive.chainTierWords(result.chain_tier, result.chain);
     if (chainWords !== null) offer.chain_tier_words = chainWords;
+    // Phase 412 plan 15 (design 5.4 and 5.7, JOBK-16 offer half, D-06): the nest block of a scoped answer, narrowed
+    // to its named keys, and Larry's job_fit_words. Both are omitted when absent, so an unscoped offer is unchanged.
+    if (jobScope) {
+      const nest = _narrowNest(additive, result.nest);
+      if (nest) offer.nest = nest;
+      const words = _jobFitWords(additive, nest, result.chain, jobScope.job_id);
+      if (words.length > 0) offer.job_fit_words = words;
+    }
     return offer;
   } catch (_e) {
     return _disclosureOffer(problemType, 'offer_error');
@@ -787,6 +915,8 @@ async function adaptChainToRunInput(brainChain, opts) {
 }
 
 module.exports = {
+  _digitFree, // Phase 412 plan 15 Codex M1 test seam
+
   recommendFrameworkChain: recommendFrameworkChain,
   recommendCanonicalTargets: recommendCanonicalTargets,
   // Constants exposed for invariant tests + the async chain path.

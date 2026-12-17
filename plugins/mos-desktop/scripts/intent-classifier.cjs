@@ -99,7 +99,7 @@ const ZERO_SCORE_GATE_MIN_TOKENS = (function () {
   return n;
 })();
 
-const { STOP_WORDS, tokenize } = require('../lib/core/intent/stop-words.cjs');
+const { tokenize } = require('../lib/core/intent/stop-words.cjs');
 
 // Brand / boilerplate STOP-SET (2026-06-28 fix). Product-branded and paste-chrome
 // tokens are credited by scoreRoom as if they were real room-name or entity
@@ -213,8 +213,8 @@ const strictModeMod = require(
 // (this script's Phase 91 nav convention) to MINDRIAN_ROOMS_HOME (the
 // chokepoint's convention) so existing call sites + test fixtures that
 // set MINDRIAN_ROOMS_ROOT continue to work without modification. Local
-// helpers activeRoomFromRegistry + registeredRoomNames + readRegistry +
-// resolveRoomsRootForNav are PRESERVED because they are consumed
+// helpers activeRoomFromRegistry + registeredRoomNames + readRegistry
+// are PRESERVED because they are consumed
 // elsewhere in this script for scope-matching at multiple call sites.
 // RCA resolve-active-room-cross-session-bleed (D1): resolveActiveRoomDir is
 // MACHINE-WIDE by design ("which room is active on this machine"). Using it as
@@ -489,6 +489,9 @@ let STDIN_CWD;
 let TURN_ROOM_SOURCE = null;
 // Phase 400.5 CONTEXT 5e (b): the deadlineAt of the run() turn (epoch ms), null on the CLI path. Reset by setTurnInput.
 let TURN_DEADLINE_AT = null;
+// Phase 414-05 (OR-414-7): the non-command prompt count of this session (the dispatcher's nc), null on the CLI path.
+// Reset by setTurnInput; set by runOnce from opts.promptIndex.
+let TURN_PROMPT_INDEX = null;
 
 // True only when deadlineAt is a finite number and the time is at or past it.
 function deadlinePassed(deadlineAt) {
@@ -503,6 +506,7 @@ function setTurnInput(raw) {
   STDIN_CWD = extractCwd(STDIN_RAW);
   TURN_ROOM_SOURCE = null;
   TURN_DEADLINE_AT = null;
+  TURN_PROMPT_INDEX = null;
   // A binding read memoized for an earlier turn must not answer this turn (a long-lived process runs many turns).
   SESSION_BINDING_CACHE = null;
 }
@@ -1072,7 +1076,6 @@ function shouldSkipReachPenalties(elapsedMs) {
     && elapsedMs >= NAV_HARD_TIMEOUT_MS;
 }
 const TRACE_ROTATE_AT = 50;
-const TRACE_KEEP_AFTER_ROTATE = 40;
 
 function resolveActiveSectionPathForRoom(roomDir) {
   if (!roomDir) return null;
@@ -1149,19 +1152,6 @@ function focusSectionSlug(roomDb, navigationMod, roomDir, sessionId) {
 function sectionForSelector(roomDir, sectionPath, elapsedMs) {
   if (shouldSkipReachPenalties(elapsedMs)) return undefined;
   return sectionSlugForEngine(roomDir, sectionPath);
-}
-
-function resolveRoomsRootForNav() {
-  // Wider env-var acceptance than Phase 83 resolveMindrianRoomsRoot. The Phase
-  // 91 hot path accepts either MINDRIAN_ROOMS_HOME or MINDRIAN_ROOMS_ROOT so
-  // tests + bash + node converge on the same fixture without divergent env
-  // conventions. 260917-dia (Task C): the shared roomsHomeEnv() resolver
-  // already applies the HOME-then-ROOT precedence; this collapses the prior
-  // two separate existsSync checks (ROOT then HOME) into one existsSync check
-  // on whichever value roomsHomeEnv() picks.
-  const envValue = roomsHomeEnv();
-  if (envValue && fs.existsSync(envValue)) return envValue;
-  return resolveMindrianRoomsRoot();
 }
 
 function resolveActiveRoomDir() {
@@ -3150,7 +3140,6 @@ function emitBindingGate(args) {
   const a = (args && typeof args === 'object') ? args : {};
   const best = a.best;
   const scored = Array.isArray(a.scored) ? a.scored : [];
-  const sealedRooms = Array.isArray(a.sealedRooms) ? a.sealedRooms : [];
   const roomDir = a.roomDir;
   const sessionId = a.sessionId;
   // 260917-dia (Task B): the off-scope bound primary, when the caller resolved
@@ -3830,10 +3819,19 @@ module.exports = {
 // NAVIGATION DECISION block, so a JSON envelope that main() wrote stays the first bytes of stdout and the
 // suppress-when-unchanged marker cannot remove the line. No room content, no user text, no Brain call.
 // MINDRIAN_VOICE_REMINDER=0 turns it off. Fail-silent: the hook must never break a prompt.
-function emitVoiceReminder() {
+// Phase 414-05 (OR-414-7): ctx {roomBound, promptIndex} plus the mode of voice-reminder-mode.json (written only by
+// lib/hmi/voice-style-log.cjs checkReminderRevert; absent or unreadable means cadence) go to the rule.
+function emitVoiceReminder(ctx) {
   try {
+    const c = ctx || {};
+    let mode = 'cadence';
+    try {
+      const home = process.env.MINDRIAN_HOME || path.join(os.homedir(), '.mindrian');
+      const rec = JSON.parse(fs.readFileSync(path.join(home, 'voice-reminder-mode.json'), 'utf8'));
+      if (rec && rec.mode === 'every') mode = 'every';
+    } catch (_m) { mode = 'cadence'; }
     const identity = require(path.join(__dirname, '..', 'lib', 'hmi', 'larry-identity.cjs'));
-    if (identity.shouldEmitVoiceReminder(STDIN_MESSAGE, process.env)) {
+    if (identity.shouldEmitVoiceReminder(STDIN_MESSAGE, process.env, { roomBound: !!c.roomBound, promptIndex: c.promptIndex, mode })) {
       OUT(identity.REMINDER_LINE + '\n');
     }
   } catch (_) {
@@ -3853,7 +3851,21 @@ async function runTurn() {
 try {
   const injectionStart = Date.now();
   const code = main();
-  emitVoiceReminder();
+  // Phase 414-05 (design 3.4 step 5): the session room is resolved once, before the voice line, and reused by the
+  // navigation block below. Same resolver, same options and the same STDIN_MESSAGE guard as before.
+  let machineWideDir = null;
+  let sessionId = null;
+  let roomDir = null;
+  if (STDIN_MESSAGE && STDIN_MESSAGE.length > 0) {
+    try {
+      machineWideDir = resolveActiveRoomDir();
+      sessionId = resolveSessionId(machineWideDir || '');
+      roomDir = resolveSessionRoomDir(sessionId, machineWideDir, {
+        requireOwnership: true, cwd: STDIN_CWD, recordSource: true,
+      });
+    } catch (_) { roomDir = null; }
+  }
+  emitVoiceReminder({ roomBound: roomDir, promptIndex: TURN_PROMPT_INDEX });
   if (injectionEnabled()) {
     try {
       injectGraphFindings(injectionStart);
@@ -3893,11 +3905,7 @@ try {
     // room whose .room-root sentinel is at or above the hook stdin cwd, then the registry active room with the
     // ownership gate. The site no longer skips when the registry has no active room: a bound session or a cwd inside a
     // room still gets its block. With no room at all the block is skipped and the cue says so.
-    const machineWideDir = resolveActiveRoomDir();
-    const sessionId = resolveSessionId(machineWideDir || '');
-    const roomDir = resolveSessionRoomDir(sessionId, machineWideDir, {
-      requireOwnership: true, cwd: STDIN_CWD, recordSource: true,
-    });
+    // Phase 414-05: machineWideDir, sessionId and roomDir were resolved once after main(), above the voice line.
     if (!roomDir && STDIN_SESSION_ID) {
       try {
         require(path.join(__dirname, '..', 'lib', 'statusline', 'next-move-cache.cjs'))
@@ -4286,6 +4294,8 @@ async function runOnce(input, opts) {
     setTurnInput(input);
     const deadlineAt = opts && Number.isFinite(opts.deadlineAt) ? opts.deadlineAt : null;
     TURN_DEADLINE_AT = deadlineAt;
+    const pi = opts ? opts.promptIndex : null;
+    TURN_PROMPT_INDEX = Number.isInteger(pi) && pi > 0 ? pi : null;
     let turn = runTurn();
     if (deadlineAt !== null) {
       const waitMs = Math.max(0, deadlineAt - Date.now());

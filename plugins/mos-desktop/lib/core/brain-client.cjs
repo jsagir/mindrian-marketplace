@@ -437,6 +437,619 @@ function _callSignal(opts) {
   return timer;
 }
 
+// Plan 412-08 (JOBK-39, stage 9 M1): tools whose guard call always gets the
+// room inputs, by tool base, marked or not.
+const _ROOM_INPUT_TOOLS = Object.freeze(['find_bottlenecks', 'find_whitespace', 'persona_card']);
+
+const _NOT_PLAIN = Object.freeze({ ok: false });
+
+/**
+ * Plan 412-08 (design 5.2 step 4, JOBK-36): one plain-data copy of a callTool
+ * argument, or {ok: false}.
+ *
+ * Plain data: strings, finite numbers, booleans, null, arrays (prototype
+ * Array.prototype) and objects whose prototype is Object.prototype or null,
+ * with own enumerable data properties only. The walk reads property
+ * descriptors, so it never runs a getter, and it copies each value from the
+ * descriptor it read, so a later read cannot change the copy. Not plain: an
+ * accessor, an own key toJSON, a non-enumerable own property, a symbol key,
+ * another prototype (Date, Map, Set, a class instance), a function, a
+ * symbol, a bigint, NaN, Infinity and a cycle.
+ *
+ * Byte identity with JSON.stringify (planner clarification): an own data
+ * property whose value is undefined is skipped and an undefined array element
+ * (or a hole) becomes null. A top-level undefined value is plain, with an
+ * undefined copy (the body then has no arguments key, as today).
+ *
+ * skipTopKey: a top-level own key that is skipped without reading its value
+ * (the caller nest of the front check). Never throws.
+ */
+function _plainSnapshot(value, skipTopKey) {
+  const ancestors = [];
+  function walk(v, top) {
+    if (v === null) return { ok: true, value: null };
+    const t = typeof v;
+    if (t === 'string' || t === 'boolean') return { ok: true, value: v };
+    if (t === 'number') return Number.isFinite(v) ? { ok: true, value: v } : _NOT_PLAIN;
+    if (t !== 'object') return _NOT_PLAIN;
+    if (ancestors.indexOf(v) !== -1) return _NOT_PLAIN;
+    const isArray = Array.isArray(v);
+    const proto = Object.getPrototypeOf(v);
+    if (isArray ? proto !== Array.prototype : (proto !== Object.prototype && proto !== null)) return _NOT_PLAIN;
+    const descs = Object.getOwnPropertyDescriptors(v);
+    const keys = Reflect.ownKeys(descs);
+    ancestors.push(v);
+    try {
+      if (isArray) {
+        const len = descs.length && descs.length.value;
+        if (!Number.isInteger(len) || len < 0) return _NOT_PLAIN;
+        for (const k of keys) {
+          if (k === 'length') continue;
+          const n = typeof k === 'string' ? Number(k) : NaN;
+          if (!Number.isInteger(n) || n < 0 || n >= len || String(n) !== k) return _NOT_PLAIN;
+        }
+        const out = [];
+        for (let i = 0; i < len; i += 1) {
+          const d = descs[String(i)];
+          if (!d) {
+            out.push(null);
+            continue;
+          }
+          // Codex 412-08 round 2 m1: any accessor (even with get and set
+          // undefined) and any non-enumerable index is not plain.
+          if (!('value' in d) || 'get' in d || 'set' in d || d.enumerable !== true) return _NOT_PLAIN;
+          if (d.value === undefined) {
+            out.push(null);
+            continue;
+          }
+          const r = walk(d.value, false);
+          if (!r.ok) return _NOT_PLAIN;
+          out.push(r.value);
+        }
+        return { ok: true, value: out };
+      }
+      const out = {};
+      for (const k of keys) {
+        if (typeof k !== 'string') return _NOT_PLAIN;
+        if (top && skipTopKey && k === skipTopKey) continue;
+        const d = descs[k];
+        if (k === 'toJSON' || 'get' in d || 'set' in d || !('value' in d) || d.enumerable !== true) return _NOT_PLAIN;
+        if (d.value === undefined) continue;
+        const r = walk(d.value, false);
+        if (!r.ok) return _NOT_PLAIN;
+        // defineProperty, so a key named __proto__ stays an own data key.
+        Object.defineProperty(out, k, { value: r.value, enumerable: true, writable: true, configurable: true });
+      }
+      return { ok: true, value: out };
+    } finally {
+      ancestors.pop();
+    }
+  }
+  try {
+    if (value === undefined) return { ok: true, value: undefined };
+    return walk(value, true);
+  } catch (_e) {
+    // A proxy trap or a stack overflow: not plain (the logged path decides).
+    return _NOT_PLAIN;
+  }
+}
+
+function _deepFreeze(v) {
+  if (v !== null && typeof v === 'object' && !Object.isFrozen(v)) {
+    Object.freeze(v);
+    for (const k of Object.keys(v)) _deepFreeze(v[k]);
+  }
+  return v;
+}
+
+// The guard's empty-payload rule on the raw args (part8-egress-guard.cjs
+// _isProvablyEmptyPayload): a non-array object with zero own enumerable
+// string keys. Never throws (a throwing proxy is not empty).
+function _rawZeroKeyObject(args) {
+  try {
+    return args !== null && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).length === 0;
+  } catch (_e) {
+    return false;
+  }
+}
+
+function _ownKey(o, k) {
+  return o !== null && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
+}
+
+/**
+ * Plan 412-08 (design 5.2 steps 1 and 4, JOBK-36, JOBK-37): the one argument
+ * string of a callTool dispatch. Returns {argsJson, disclosure} or
+ * {sentinel}. Every would-be refusal asks _part8Disposition (site calltool,
+ * verdict block); a sentinel returns only when the switch refuses
+ * (RUNTIME_BLOCKS true). Default: the call goes on and 1 disclosure line is
+ * written per check. A caller nest is never read and never sent.
+ *
+ * sentinel null: JSON.stringify of non-plain args threw (a cycle, a bigint).
+ * Nothing can be sent; null is today's outcome for that input (the old
+ * attempt loop caught the throw as a transport failure and returned null).
+ */
+function _prepareArgsJson(toolName, args) {
+  let disclosure = null;
+  const ask = function (egressClass) {
+    const d = _part8Disposition({ tool: toolName, egress_class: egressClass }, 'calltool', 'block');
+    if (d.refuse) return { error: 'egress_blocked', tool: toolName, egress_class: egressClass };
+    if (!disclosure) disclosure = d.disclosure;
+    return null;
+  };
+  // Step 1, the front check: the own key test never reads the value.
+  let nestSkipped = false;
+  try {
+    nestSkipped = _ownKey(args, 'nest');
+  } catch (_e) {
+    nestSkipped = false;
+  }
+  if (nestSkipped) {
+    const refusal = ask('nest_not_accepted');
+    if (refusal) return { sentinel: refusal };
+  }
+  // Step 4, the plain snapshot.
+  const snap = _plainSnapshot(args, nestSkipped ? 'nest' : null);
+  let argsJson;
+  if (snap.ok) {
+    argsJson = snap.value === undefined ? undefined : JSON.stringify(snap.value);
+  } else {
+    const refusal = ask('args_not_plain');
+    if (refusal) return { sentinel: refusal };
+    try {
+      argsJson = _serializeArgsOnce(args, nestSkipped);
+    } catch (_e) {
+      return { sentinel: null };
+    }
+  }
+  // Both paths (codex 412-08 round 1 B1): a nest that appears only now (on
+  // serialization, or behind a proxy that hid it from the own-key test) is
+  // removed from the parsed object and logged.
+  if (argsJson !== undefined) {
+    const parsed = JSON.parse(argsJson);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) && _ownKey(parsed, 'nest')) {
+      delete parsed.nest;
+      const nestRefusal = ask('nest_not_accepted');
+      if (nestRefusal) return { sentinel: nestRefusal };
+      argsJson = JSON.stringify(parsed);
+    }
+  }
+  return { argsJson: argsJson, disclosure: disclosure };
+}
+
+/**
+ * Plan 412-08 (codex rounds 1 to 3): one serialization of non-plain args, in
+ * the old envelope context, without reading a skipped caller nest.
+ *
+ * Without a skipped nest (or for an array, which never serializes a nest key)
+ * it is JSON.stringify({arguments: args}): a toJSON gets the key "arguments"
+ * and runs once, as before.
+ *
+ * With a skipped nest on a non-array object it does the first step of
+ * JSON.stringify itself: it finds toJSON (a data property, or an accessor read
+ * once, on the object or its prototype chain), and calls it once with this
+ * set to the caller object and the key "arguments", so private fields work.
+ * The value is then serialized through _withoutNestView, which hides the key
+ * nest and suppresses a second top-level toJSON (JSON.stringify never applies
+ * toJSON twice at one level). So neither a nest getter nor a nest.toJSON of
+ * the caller object or of its toJSON result runs, and a toJSON that returns
+ * this still sends no nest.
+ *
+ * Returns the argument string, or undefined when the args serialize to
+ * nothing. Throws what JSON.stringify throws (a cycle, a bigint).
+ */
+function _serializeArgsOnce(args, skipNest) {
+  let source = args;
+  if (skipNest && args !== null && typeof args === 'object' && !Array.isArray(args)) {
+    let value = args;
+    const fn = _toJSONOf(args);
+    if (typeof fn === 'function') value = fn.call(args, 'arguments');
+    source = (value !== null && typeof value === 'object' && !Array.isArray(value) && !_isBoxedPrimitive(value))
+      ? _withoutNestView(value)
+      : value;
+  }
+  const wrapped = JSON.stringify({ arguments: source });
+  // '{"arguments":' is 13 characters; '{}' means the args serialize to nothing.
+  return wrapped === '{}' ? undefined : wrapped.slice(13, -1);
+}
+
+// The toJSON that JSON.stringify would read from o: the first own toJSON on
+// o or its prototype chain, a data value or an accessor read once with o as
+// the receiver (the same single Get).
+function _toJSONOf(o) {
+  for (let p = o; p !== null && p !== undefined; p = Object.getPrototypeOf(p)) {
+    const d = Object.getOwnPropertyDescriptor(p, 'toJSON');
+    if (d) return 'value' in d ? d.value : (typeof d.get === 'function' ? d.get.call(o) : undefined);
+  }
+  return undefined;
+}
+
+// A Number, String, Boolean or BigInt object: JSON.stringify reads its
+// primitive value from an internal slot that a proxy does not have.
+function _isBoxedPrimitive(v) {
+  const tag = Object.prototype.toString.call(v);
+  return tag === '[object Number]' || tag === '[object String]' || tag === '[object Boolean]' || tag === '[object BigInt]';
+}
+
+// A read-only view of obj without the key nest and without a top-level
+// toJSON, for JSON.stringify. The target is a fresh empty object, so the proxy
+// invariants hold for any obj (a non-configurable nest included). Every other
+// read goes to obj with obj as the receiver, so a getter that reads a private
+// field still works.
+function _withoutNestView(obj) {
+  return new Proxy({}, {
+    ownKeys() {
+      return Reflect.ownKeys(obj).filter((k) => k !== 'nest');
+    },
+    getOwnPropertyDescriptor(_t, k) {
+      if (k === 'nest') return undefined;
+      const d = Reflect.getOwnPropertyDescriptor(obj, k);
+      if (d) d.configurable = true;
+      return d;
+    },
+    get(_t, k) {
+      if (k === 'nest' || k === 'toJSON') return undefined;
+      return Reflect.get(obj, k, obj);
+    },
+  });
+}
+
+/**
+ * Plan 412-08 (design 5.2 step 6, design rule 4): the tools/call body, built
+ * once from the argument string the guard decided. Byte-equal to the old
+ * JSON.stringify({jsonrpc, id, method, params: {name, arguments}}): an
+ * undefined argument string (or tool name) leaves its key out, as before.
+ */
+function _toolsCallBody(toolName, argsJson) {
+  const head = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: toolName } });
+  if (argsJson === undefined) return head;
+  const open = head.slice(0, -2);
+  return open + (open.endsWith('{') ? '' : ',') + '"arguments":' + argsJson + '}}';
+}
+
+// Plan 412-11 (design 5.2, rule 2): the two ranked reads that take a nest
+// block from callTool. find_frameworks_for_problem_type never gets one (4.4).
+const _SCOPED_READS = Object.freeze(['recommend_chain', 'commands_for_problem_type']);
+
+function _isPlainObject(v) {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+// opts.jobScope is a plain object and the tool is a ranked read. A jobScope on
+// any other tool is ignored and onScope is not called.
+function _wantsScope(toolName, opts) {
+  if (!opts || typeof opts !== 'object') return false;
+  let js;
+  try { js = opts.jobScope; } catch (_e) { return false; }
+  if (!_isPlainObject(js)) return false;
+  const base = typeof toolName === 'string' ? toolName.split('__').at(-1) : '';
+  return _SCOPED_READS.indexOf(base) !== -1;
+}
+
+// Plan 412-14 (design 5.2 "Need text", owner rulings 2026-12-15): the room
+// predicate codes of a need-text call. A failing roomEligibility reason maps
+// to need_text_room, a medicine room to need_text_clinical.
+const _NEED_TEXT_ROOM_CODES = Object.freeze({
+  room_unbound: 'need_text_room',
+  room_no_state: 'need_text_room',
+  room_state_malformed: 'need_text_room',
+  clinical_room: 'need_text_clinical',
+});
+
+// opts.need_text === true, read once and never thrown.
+function _wantsNeedText(opts) {
+  if (!opts || typeof opts !== 'object') return false;
+  try { return opts.need_text === true; } catch (_e) { return false; }
+}
+
+// The room predicate of a need-text call: null when the room is eligible,
+// else need_text_room or need_text_clinical. A predicate that cannot load
+// gives need_text_room (fail to the logged code, never to ok).
+function _needTextRoomCode(room) {
+  let elig = null;
+  try {
+    const mod = _loadShapePacketModule();
+    elig = mod && typeof mod.roomEligibility === 'function' ? mod.roomEligibility(room && room.status, room && room.roomDir) : null;
+  } catch (_e) {
+    elig = null;
+  }
+  if (elig && elig.ok === true) return null;
+  const reason = elig && typeof elig.reason === 'string' ? elig.reason : 'room_no_state';
+  return Object.prototype.hasOwnProperty.call(_NEED_TEXT_ROOM_CODES, reason) ? _NEED_TEXT_ROOM_CODES[reason] : 'need_text_room';
+}
+
+// Plan 412-14: the need-text checks of callTool that come before the snapshot
+// (design 5.2 step 2). Each would-be refusal goes to _part8Disposition (site
+// calltool). Returns {sentinel} when the switch refuses (RUNTIME_BLOCKS true:
+// no request, no guard run), else {room, ignoreScope, disclosure}.
+function _needTextPrecheck(toolName, opts) {
+  let disclosure = null;
+  const ask = function (egressClass) {
+    const d = _part8Disposition({ tool: toolName, egress_class: egressClass }, 'calltool', 'block');
+    if (d.refuse) return { error: 'egress_blocked', tool: toolName, egress_class: egressClass };
+    if (!disclosure) disclosure = d.disclosure;
+    return null;
+  };
+  // need_text together with jobScope: the jobScope is ignored (no nest rides
+  // with a need, onScope is not called) and the combination is logged.
+  let js;
+  try { js = opts.jobScope; } catch (_e) { js = undefined; }
+  const ignoreScope = js !== undefined && js !== null;
+  if (ignoreScope) {
+    const refusal = ask('need_text_refused');
+    if (refusal) return { sentinel: refusal };
+  }
+  // The room predicate, before the guard.
+  const room = _resolveEgressRoomDir();
+  const code = _needTextRoomCode(room);
+  if (code) {
+    const refusal = ask(code);
+    if (refusal) return { sentinel: refusal };
+  }
+  return { room: room, ignoreScope: ignoreScope, disclosure: disclosure };
+}
+
+/**
+ * Plan 412-11 (design 5.2 step 2, the planner's order; first failure wins):
+ * (1) the channel bit job_key_channel, else channel_off; (2) the room rule
+ * roomEligibility on the _resolveEgressRoomDir() result, else its reason;
+ * (3) the job is a pinned user job with a D-01 section, else job_not_pinned;
+ * (4) the verified destination from the cache, else
+ * 'destination_unverified:' + its code. The only network read (theo_health)
+ * comes last, so no bound room means no read.
+ *
+ * On a pass (step 3): the args parsed from the argument string the front
+ * check made, without own key shape (shape_dropped, rule 7), with the minted
+ * block appended last as nest. Only this function mints a nest block (rule 2).
+ *
+ * Returns the scope state: the provenance fields, plus mintedNest,
+ * scopedJson and room for the dispatch. Never throws. Writes nothing.
+ */
+async function _scopeDecision(toolName, argsJson, jobScope) {
+  const state = {
+    tool: toolName,
+    job_id: null,
+    job_source: null,
+    section_kind: null,
+    shape_dropped: false,
+    scoped_any_attempt: false,
+    scoped_final: false,
+    reason: null,
+    mintedNest: null,
+    scopedJson: undefined,
+    room: null,
+  };
+  const fail = function (reason) { state.reason = reason; return state; };
+  try {
+    state.job_id = typeof jobScope.job_id === 'string' ? jobScope.job_id : null;
+    state.job_source = typeof jobScope.job_source === 'string' ? jobScope.job_source : null;
+  } catch (_e) {
+    return fail('job_not_pinned');
+  }
+  // (1) The channel bit. A guard that cannot load means the channel is off.
+  let guard = null;
+  try {
+    guard = require('./part8-egress-guard.cjs');
+    if (guard.activation('job_key_channel') !== true) return fail('channel_off');
+  } catch (_e) {
+    return fail('channel_off');
+  }
+  // (2) The room rule, on the room the guard run will also use.
+  state.room = _resolveEgressRoomDir();
+  let elig = null;
+  try {
+    const mod = _loadShapePacketModule();
+    elig = mod && typeof mod.roomEligibility === 'function' ? mod.roomEligibility(state.room.status, state.room.roomDir) : null;
+  } catch (_e) {
+    elig = null;
+  }
+  if (!elig || elig.ok !== true) return fail((elig && typeof elig.reason === 'string') ? elig.reason : 'room_no_state');
+  // (3) The pinned job and its D-01 section.
+  let section;
+  try {
+    const enums = guard.pinnedNestEnums();
+    section = state.job_id !== null && enums.user_job_ids.has(state.job_id) ? enums.section_for_job.get(state.job_id) : undefined;
+  } catch (_e) {
+    section = undefined;
+  }
+  if (typeof section !== 'string' || section.length === 0) return fail('job_not_pinned');
+  // The ranked reads always send an object; anything else is not scoped.
+  const parsed = argsJson === undefined ? undefined : JSON.parse(argsJson);
+  if (!_isPlainObject(parsed)) return fail('args_not_object');
+  // (4) The verified destination, last: the only network read.
+  let dest = null;
+  try {
+    dest = await _destinationCheckCached();
+  } catch (_e) {
+    dest = null;
+  }
+  if (!dest || dest.ok !== true) return fail('destination_unverified:' + ((dest && dest.reason) || 'health_unreachable'));
+  // Step 3: drop the shape (rule 7), then append the minted block last.
+  if (_ownKey(parsed, 'shape')) {
+    delete parsed.shape;
+    state.shape_dropped = true;
+  }
+  const nest = Object.freeze({ section_kind: section, job_id: state.job_id, request_id: crypto.randomUUID() });
+  parsed.nest = nest;
+  state.mintedNest = nest;
+  state.section_kind = section;
+  state.scopedJson = JSON.stringify(parsed);
+  return state;
+}
+
+/**
+ * Plan 412-11 (design 5.2 "Return contract", JOBK-06): the provenance leaves
+ * only through opts.onScope, once per dispatch that had a jobScope on a ranked
+ * read. No request_id, no write to disk. A throwing callback (or a rejected
+ * promise) never changes the result of callTool.
+ */
+function _reportScope(opts, s) {
+  let cb;
+  try { cb = opts.onScope; } catch (_e) { return; }
+  if (typeof cb !== 'function') return;
+  const prov = {
+    tool: s.tool,
+    job_id: s.job_id,
+    job_source: s.job_source,
+    section_kind: s.section_kind,
+    shape_dropped: s.shape_dropped,
+    scoped_any_attempt: s.scoped_any_attempt,
+    scoped_final: s.scoped_final,
+    reason: s.reason,
+  };
+  try {
+    const r = cb(prov);
+    if (r && typeof r.then === 'function') r.then(null, function () { /* ignored */ });
+  } catch (_e) { /* a callback never changes the result */ }
+}
+
+/**
+ * Plan 412-11 (design 5.2 steps 4 to 6): one guard run on the bytes of one
+ * argument string, and the Part 8 disposition of its verdict. Moved out of
+ * callTool unchanged (plan 412-08 and quick 261215-q02 logic), so a scoped
+ * dispatch that falls back to its original bytes runs the guard again on the
+ * new snapshot. Returns {refused} when the switch refuses (RUNTIME_BLOCKS
+ * true, or the Brain write carve-out), else {requestBody, disclosure}.
+ * mintedNest is the block callTool minted for a scoped snapshot, else null.
+ * room is the result of the scope decision's room read, else null.
+ */
+function _decideBytes(toolName, argsJson, writeNotEmpty, prepDisclosure, mintedNest, room, needText) {
+  const snapshot = argsJson === undefined ? undefined : _deepFreeze(JSON.parse(argsJson));
+  let ambiguousDisclosure = null;
+  let guardOutageMode = 'guard_load_failed';
+  // Quick 261215-q02: a guard refusal is held here and decided once below.
+  let beltRefusal = null;
+  let beltVerdict = 'block';
+  // Plan 412-08: the lexicon scope of the verdict, for the write sentinel.
+  let _verdictScope = null;
+  try {
+    const callToolEgressGuard = require('./part8-egress-guard.cjs');
+    guardOutageMode = 'classify_threw';
+    // Phase 369.2 Plan 01 (CODE-07, J4): a free-form Theo string gets the one
+    // verdict with the bound room resolved; every block carries the one
+    // vocabulary (token_class, reason). The packet `ambiguous` disclosure
+    // path below is byte-unchanged.
+    // Plan 392-11 (P5): the room is resolved by session (CLAUDE_CODE_SESSION_ID
+    // when the host exports it, the machine-global active room otherwise);
+    // lexicon applies to free-form tools and the generic fallback of method
+    // reads. The room status and scope apply to every tool here.
+    // Plan 412-11: a scoped dispatch passes the room its scope decision read,
+    // so the guard and the room rule see the same result.
+    const callToolEgressRoom = room || _resolveEgressRoomDir();
+    const base = typeof toolName === 'string' ? toolName.split('__').at(-1) : '';
+    // Plan 412-08 (JOBK-39, stage 9 M1): the three words-leg tools get the
+    // room inputs on every call, marked or not.
+    // Plan 412-14 (design 5.2 step 5): a need-text call always gets them.
+    const needsRoom = callToolEgressGuard._isFreeFormTool(toolName) ||
+      callToolEgressGuard.TYPED_READ_TOOLS[base]?.genericFallback === true ||
+      _ROOM_INPUT_TOOLS.indexOf(base) !== -1 || needText === true;
+    const callToolEgressVerdict = callToolEgressGuard.classify(snapshot, {
+      toolName: toolName,
+      wire: true,
+      roomDir: needsRoom && callToolEgressRoom.status === 'bound' ? callToolEgressRoom.roomDir : null,
+      roomStatus: callToolEgressRoom.status,
+      lexiconScope: callToolEgressRoom.lexicon_scope,
+      // Plan 412-11 (design 5.2 step 5): the block callTool minted, so step 1e
+      // check 6 can compare. Absent on an unscoped snapshot.
+      ...(mintedNest ? { mintedNest: mintedNest } : {}),
+      // Plan 412-14: callTool opts.need_text, so step 1f decides the payload.
+      ...(needText === true ? { needText: true } : {}),
+    });
+    if (!callToolEgressVerdict || typeof callToolEgressVerdict !== 'object') {
+      guardOutageMode = 'verdict_invalid';
+      throw new Error('part8 guard returned an invalid verdict');
+    }
+    _verdictScope = _copyLexiconScope({}, callToolEgressVerdict).lexicon_scope || null;
+    if (callToolEgressVerdict && callToolEgressVerdict.verdict === 'block') {
+      // Plan 386-27 (option-e, owner decision of plan 386-26): the class
+      // sprouts_required is answered with the typed outcome and the split
+      // guide, never a bare block. No network call, no session, no payload byte.
+      if (callToolEgressVerdict.class === 'sprouts_required') {
+        beltRefusal = _sproutsRequiredSentinel(toolName, callToolEgressVerdict);
+      } else if (callToolEgressGuard._isFreeFormTool(toolName)) {
+        beltRefusal = _egressBlockedSentinel(toolName, callToolEgressVerdict);
+      } else {
+        // Every other tool keeps the original sentinel shape, plus the lexicon
+        // scope when the verdict carries one (plan 392-11).
+        const otherSentinel = {
+          error: 'egress_blocked',
+          tool: toolName,
+          egress_class: callToolEgressVerdict.class || 'content_set',
+        };
+        _copyLexiconScope(otherSentinel, callToolEgressVerdict);
+        // The token class rides to the disclosure only (the sentinel is unchanged).
+        beltRefusal = Object.assign({}, otherSentinel, { token_class: callToolEgressVerdict.token_class || null });
+        beltRefusal._sentinel = otherSentinel;
+      }
+    } else if (callToolEgressVerdict && callToolEgressVerdict.verdict === 'ambiguous') {
+      // Plan 386-27 (option-e): an ambiguous call that carries an edge or a
+      // body string by shape is not sent. It gets the typed outcome. A call
+      // whose strings are all sprouts (or numbers) keeps proceeding with the
+      // disclosure below, so a short keyword query is never stopped for being
+      // unproven. The cypher key of brain_query is not read (repo code paths).
+      // Plan 392-05 (bypass 6): a payload past the walk caps (depth 8,
+      // 2,000 nodes) comes back as a typed over_budget outcome, not false;
+      // it is refused like a body, with the reason over_budget, and nothing
+      // is sent (fail closed).
+      const edgeOrBody = _edgeOrBodyOutcome(toolName, snapshot);
+      if (edgeOrBody !== false) {
+        beltRefusal = _sproutsRequiredSentinel(toolName, _overBudgetVerdict(edgeOrBody));
+        beltVerdict = 'ambiguous';
+      } else ambiguousDisclosure = {
+        verdict: 'ambiguous',
+        egress_class: callToolEgressVerdict.class || 'unknown',
+        reason: callToolEgressVerdict.reason || null,
+        tool: toolName,
+        disposition: 'proceeded',
+      };
+      _copyLexiconScope(ambiguousDisclosure, callToolEgressVerdict);
+    }
+  } catch (_e) {
+    // Plan 386-30 (E-FAIL, owner decision of plan 386-29, 2026-11-06): the
+    // guard could not run (module missing, load error, classify threw). Fail
+    // CLOSED with a typed result and no network call, not even a session
+    // init. A provably empty payload (a plain object with no keys) carries
+    // zero bytes and proceeds. One count-only outage line is recorded either
+    // way; the log call never throws and never changes this verdict.
+    _recordGuardOutageBestEffort(toolName, guardOutageMode);
+    if (!_isProvablyEmptyPayload(snapshot)) {
+      beltRefusal = _guardUnavailableSentinel(toolName);
+      beltVerdict = 'outage';
+    }
+  }
+  // Quick 261215-q02 (D1, owner ruling 2026-11-08, "the Brain stores
+  // nothing"; orchestrator decision 2026-12-15): a Brain write is refused by
+  // tool name, the same rule as the hook block(). classify() checks CONTENT-SET
+  // before the write rule, so a write that carries an email gets class
+  // content_set; without this mark the log-only switch would send it. Any
+  // would-be refusal or disclosure on brain_write becomes write_blocked.
+  // Plan 412-08 (codex rounds 1 to 3): a write whose raw args are not a
+  // zero-key object is refused as at the plan start, also when the snapshot
+  // is empty (a caller nest removed, an undefined value skipped); the scope
+  // comes from the verdict, as the plan-start sentinel had it.
+  const _writeOnly = writeNotEmpty && !beltRefusal && !ambiguousDisclosure;
+  if ((/(^|__)brain_write$/i.test(String(toolName || '')) && (beltRefusal || ambiguousDisclosure)) || _writeOnly) {
+    const writeSentinel = { error: 'egress_blocked', tool: toolName, egress_class: 'write_blocked' };
+    if (beltRefusal && beltRefusal.lexicon_scope) writeSentinel.lexicon_scope = beltRefusal.lexicon_scope;
+    else if (_writeOnly && _verdictScope) writeSentinel.lexicon_scope = _verdictScope;
+    beltRefusal = writeSentinel;
+  }
+  if (beltRefusal) {
+    // Quick 261215-q02: the one switch decides. refuse true returns the
+    // sentinel exactly as before; refuse false sends and discloses.
+    const sentinel = beltRefusal._sentinel || beltRefusal;
+    const d = _part8Disposition(beltRefusal, 'calltool', beltVerdict);
+    if (d.refuse) return { refused: sentinel };
+    ambiguousDisclosure = d.disclosure;
+  }
+  // Plan 412-08: when the belt set no disclosure, the front-check or
+  // args_not_plain disclosure takes the same slot (as quick 261215-q02 does).
+  if (!ambiguousDisclosure && prepDisclosure) ambiguousDisclosure = prepDisclosure;
+  return { requestBody: _toolsCallBody(toolName, argsJson), disclosure: ambiguousDisclosure };
+}
+
 /**
  * Call a Brain MCP tool via HTTP.
  * @param {string} toolName - e.g., 'brain_query', 'brain_search', 'brain_schema'
@@ -504,92 +1117,104 @@ async function callTool(toolName, args, opts) {
   // strings are all sprouts (or numbers) still DISCLOSES and PROCEEDS as
   // before. The cypher key of brain_query is not read by the shape rule.
   //
+  // Quick 261215-q02 (owner ruling 2026-12-15, "do not block anything"):
+  // every Part 8 guard refusal in this file goes through _part8Disposition,
+  // which asks the one switch (lib/core/part8-disposition.cjs). RUNTIME_BLOCKS
+  // is false, so a block, an ambiguous edge or body, or a guard outage is
+  // sent and logged (1 disclosure line, and egress_disclosure on a success
+  // result). The sentinels below are kept byte-unchanged for the reversal.
+  // brain_write (class write_blocked) keeps its refusal (owner ruling
+  // 2026-11-08, "the Brain stores nothing").
+  //
   // The host PreToolUse hook (`scripts/part8-egress-guard-hook.cjs`) still
   // gates `ambiguous` with a real Shape F.1 render on the model-issued path.
   // The two enforcement points now DIVERGE BY A STATED DECISION rather than
   // by omission -- COMP-02's literal wording.
-  let ambiguousDisclosure = null;
-  let guardOutageMode = 'guard_load_failed';
-  try {
-    const callToolEgressGuard = require('./part8-egress-guard.cjs');
-    guardOutageMode = 'classify_threw';
-    // Phase 369.2 Plan 01 (CODE-07, J4): a free-form Theo string gets the one
-    // verdict with the bound room resolved; every block carries the one
-    // vocabulary (token_class, reason). The packet `ambiguous` disclosure
-    // path below is byte-unchanged.
-    // Plan 392-11 (P5): the room is resolved by session (CLAUDE_CODE_SESSION_ID
-    // when the host exports it, the machine-global active room otherwise);
-    // lexicon applies to free-form tools and the generic fallback of method
-    // reads. The room status and scope apply to every tool here.
-    const callToolEgressRoom = _resolveEgressRoomDir();
-    const base = typeof toolName === 'string' ? toolName.split('__').at(-1) : '';
-    const needsRoom = callToolEgressGuard._isFreeFormTool(toolName) ||
-      callToolEgressGuard.TYPED_READ_TOOLS[base]?.genericFallback === true;
-    const callToolEgressVerdict = callToolEgressGuard.classify(args, {
-      toolName: toolName,
-      wire: true,
-      roomDir: needsRoom && callToolEgressRoom.status === 'bound' ? callToolEgressRoom.roomDir : null,
-      roomStatus: callToolEgressRoom.status,
-      lexiconScope: callToolEgressRoom.lexicon_scope,
-    });
-    if (!callToolEgressVerdict || typeof callToolEgressVerdict !== 'object') {
-      guardOutageMode = 'verdict_invalid';
-      throw new Error('part8 guard returned an invalid verdict');
-    }
-    if (callToolEgressVerdict && callToolEgressVerdict.verdict === 'block') {
-      // Plan 386-27 (option-e, owner decision of plan 386-26): the class
-      // sprouts_required is answered with the typed outcome and the split
-      // guide, never a bare block. No network call, no session, no payload byte.
-      if (callToolEgressVerdict.class === 'sprouts_required') {
-        return _sproutsRequiredSentinel(toolName, callToolEgressVerdict);
-      }
-      if (callToolEgressGuard._isFreeFormTool(toolName)) {
-        return _egressBlockedSentinel(toolName, callToolEgressVerdict);
-      }
-      // Every other tool keeps the original sentinel shape, plus the lexicon
-      // scope when the verdict carries one (plan 392-11).
-      const otherSentinel = {
-        error: 'egress_blocked',
-        tool: toolName,
-        egress_class: callToolEgressVerdict.class || 'content_set',
-      };
-      _copyLexiconScope(otherSentinel, callToolEgressVerdict);
-      return otherSentinel;
-    } else if (callToolEgressVerdict && callToolEgressVerdict.verdict === 'ambiguous') {
-      // Plan 386-27 (option-e): an ambiguous call that carries an edge or a
-      // body string by shape is not sent. It gets the typed outcome. A call
-      // whose strings are all sprouts (or numbers) keeps proceeding with the
-      // disclosure below, so a short keyword query is never stopped for being
-      // unproven. The cypher key of brain_query is not read (repo code paths).
-      // Plan 392-05 (bypass 6): a payload past the walk caps (depth 8,
-      // 2,000 nodes) comes back as a typed over_budget outcome, not false;
-      // it is refused like a body, with the reason over_budget, and nothing
-      // is sent (fail closed).
-      const edgeOrBody = _edgeOrBodyOutcome(toolName, args);
-      if (edgeOrBody !== false) {
-        return _sproutsRequiredSentinel(toolName, _overBudgetVerdict(edgeOrBody));
-      }
-      ambiguousDisclosure = {
-        verdict: 'ambiguous',
-        egress_class: callToolEgressVerdict.class || 'unknown',
-        reason: callToolEgressVerdict.reason || null,
-        tool: toolName,
-        disposition: 'proceeded',
-      };
-      _copyLexiconScope(ambiguousDisclosure, callToolEgressVerdict);
-    }
-  } catch (_e) {
-    // Plan 386-30 (E-FAIL, owner decision of plan 386-29, 2026-11-06): the
-    // guard could not run (module missing, load error, classify threw). Fail
-    // CLOSED with a typed result and no network call, not even a session
-    // init. A provably empty payload (a plain object with no keys) carries
-    // zero bytes and proceeds. One count-only outage line is recorded either
-    // way; the log call never throws and never changes this verdict.
-    _recordGuardOutageBestEffort(toolName, guardOutageMode);
-    if (!_isProvablyEmptyPayload(args)) {
-      return _guardUnavailableSentinel(toolName);
-    }
+  //
+  // Phase 412 plan 08 (design 5.2 "callTool order" steps 1 and 4 to 7, design
+  // rules 4 and 5, codex_critic Blocker 2, stage 9 NB1; owner rulings
+  // 2026-12-15 "do not block anything"): the guard decides the exact bytes
+  // that are sent. (1) A caller-supplied own key nest is never read and never
+  // sent; it is logged nest_not_accepted through _part8Disposition and the
+  // call goes on without it. (4) _plainSnapshot copies plain data once; args
+  // that are not plain data (toJSON, an accessor, a Date, a Map, a class
+  // instance, a function) are logged args_not_plain and sent from one
+  // JSON.stringify, so a toJSON or a getter runs exactly once. (5) The guard
+  // runs once, with wire true, on the frozen object parsed back from that one
+  // string. (6, 7) The body embeds the same string on every attempt. These two
+  // checks refuse only when RUNTIME_BLOCKS is true (the old sentinels).
+  // Codex 412-08 round 2 B1: a Brain write is decided on the raw args (the
+  // guard rule: every brain_write is write_blocked unless it is a zero-key
+  // object), so a key that serializes to nothing or to a throw cannot turn
+  // the write into an empty payload or a null.
+  const _writeNotEmpty = typeof toolName === 'string' && toolName.indexOf('brain_write') !== -1 && !_rawZeroKeyObject(args);
+  // Plan 412-14 (design 5.2 "Need text", JOBK-22 caller half): with
+  // opts.need_text the room predicate runs first (need_text_room,
+  // need_text_clinical), and a jobScope beside the mark is ignored
+  // (need_text_refused). Every code goes through _part8Disposition: by default
+  // the call goes on with 1 disclosure line; RUNTIME_BLOCKS true returns the
+  // sentinel with no request and no guard run. The one guard run below gets
+  // needText true and the room inputs.
+  const _needText = _wantsNeedText(opts);
+  let _need = null;
+  if (_needText) {
+    _need = _needTextPrecheck(toolName, opts);
+    if (_need.sentinel) return _need.sentinel;
   }
+  let _prep = _prepareArgsJson(toolName, args);
+  if (_prep.sentinel !== undefined) {
+    if (_writeNotEmpty) {
+      // The plan-start return value: the guard verdict carried the scope.
+      const w = { error: 'egress_blocked', tool: toolName, egress_class: 'write_blocked' };
+      try { _copyLexiconScope(w, _resolveEgressRoomDir()); } catch (_e) { /* no scope */ }
+      if (_part8Disposition(w, 'calltool', 'block').refuse) return w;
+    }
+    return _prep.sentinel;
+  }
+  // Plan 412-11 (design 5.2 steps 2 and 3, rules 1, 2, 5 and 7): the scope
+  // decision runs only for opts.jobScope on recommend_chain or
+  // commands_for_problem_type. Any failure sends the original bytes unscoped
+  // and never stops the call (owner rulings 2026-12-15). onScope gets the
+  // provenance once, after the last attempt.
+  if (_need && _need.disclosure && !_prep.disclosure) _prep = Object.assign({}, _prep, { disclosure: _need.disclosure });
+  const _scope = (!_needText && _wantsScope(toolName, opts)) ? await _scopeDecision(toolName, _prep.argsJson, opts.jobScope) : null;
+  try {
+    return await _dispatchDecided(toolName, opts, _prep, _scope, _writeNotEmpty, _need);
+  } finally {
+    if (_scope) _reportScope(opts, _scope);
+  }
+}
+
+/**
+ * Plan 412-11: the guard run and the HTTP attempts of one callTool dispatch.
+ * A scoped dispatch sends the scoped bytes; before each retry attempt the
+ * destination is re-checked from the cache, and a failure restores the
+ * original bytes (shape included), runs the guard again and sends unscoped
+ * from then on. A scoped attempt never follows a redirect (redirect manual):
+ * a 3xx goes to _part8Disposition as scoped_redirect; by default the dispatch
+ * turns unscoped and the next attempt goes at once without a retry slot.
+ * With RUNTIME_BLOCKS true the 3xx fails the attempt as a transport failure.
+ */
+async function _dispatchDecided(toolName, opts, _prep, _scope, _writeNotEmpty, _need) {
+  let scopedNow = !!(_scope && _scope.mintedNest);
+  // Plan 412-14: a need-text call has no scope; the guard gets needText true
+  // and the room the predicate read.
+  const needText = !!_need;
+  const decided = _decideBytes(toolName, scopedNow ? _scope.scopedJson : _prep.argsJson, _writeNotEmpty, _prep.disclosure, scopedNow ? _scope.mintedNest : null, _scope ? _scope.room : (_need ? _need.room : null), needText);
+  if (decided.refused !== undefined) return decided.refused;
+  let requestBody = decided.requestBody;
+  let ambiguousDisclosure = decided.disclosure;
+  // The original bytes, guarded again on a new snapshot. Returns a refusal
+  // object when the switch refuses, else null.
+  const unscope = function (reason) {
+    scopedNow = false;
+    _scope.reason = reason;
+    const again = _decideBytes(toolName, _prep.argsJson, _writeNotEmpty, _prep.disclosure, null, _scope.room, needText);
+    if (again.refused !== undefined) return again;
+    requestBody = again.requestBody;
+    ambiguousDisclosure = again.disclosure;
+    return null;
+  };
 
   try {
     // Phase 87-07: reuse cached Brain session (5-min TTL) instead of
@@ -613,28 +1238,69 @@ async function callTool(toolName, args, opts) {
     // it survives iterations.
     let rlAttempt = 0;
     let rlTruncated = false; // OQ-4: set when MINDRIAN_BRAIN_RATELIMIT_MAX_WAIT_MS truncated a wait this call.
+    let fetches = 0; // Plan 412-11: tools/call fetches made by this dispatch
     for (let attempt = 0; ; attempt += 1) {
+      // Plan 412-11 (design 5.2 "Retries of a scoped dispatch"): before each
+      // retry of a scoped dispatch, re-check the destination from the cache.
+      if (scopedNow && fetches > 0) {
+        const recheck = await _destinationCheckCached();
+        if (!recheck || recheck.ok !== true) {
+          const r = unscope('destination_unverified:' + ((recheck && recheck.reason) || 'health_unreachable'));
+          if (r) return r.refused;
+        }
+      }
+      if (_scope) {
+        if (scopedNow) _scope.scoped_any_attempt = true;
+        _scope.scoped_final = scopedNow;
+      }
+      fetches += 1;
       let toolRes;
       try {
         toolRes = await fetch(`${BRAIN_URL}/mcp`, {
           method: 'POST',
           signal: (opts === undefined || opts === null) ? AbortSignal.timeout(BRAIN_REQUEST_TIMEOUT_MS) : _callSignal(opts),
+          // Phase 412 plan 05 (codex round 2 M4): opts.redirect 'error' makes a
+          // redirected tools/call reply a transport failure, so the answer can
+          // only come from BRAIN_URL. Without the option fetch follows as before.
+          // Plan 412-11 (T-412-44): a scoped attempt never follows a redirect;
+          // redirect manual returns the 3xx, handled below. Unscoped attempts
+          // keep the default fetch options.
+          ...(scopedNow ? { redirect: 'manual' } : (opts && opts.redirect === 'error' ? { redirect: 'error' } : {})),
           headers: {
             'Content-Type': 'application/json',
             'Accept': 'application/json, text/event-stream',
             ..._installIdHeaders(),
           },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 2,
-            method: 'tools/call',
-            params: { name: toolName, arguments: args },
-          }),
+          // Plan 412-08 (design rule 4): the same bytes on every attempt,
+          // built once from the string the guard decided.
+          body: requestBody,
         });
       } catch (fetchErr) {
         // Network error / timeout at the tools/call seam -- transport-class,
         // retryable. Every other thrown error (outside this inner try) still
         // falls through to the outer catch below, unchanged.
+        if (attempt < retryMax) {
+          await _sleep(baseMs * Math.pow(3, attempt));
+          continue;
+        }
+        return null;
+      }
+
+      // Plan 412-11 (owner rulings 2026-12-15): a redirect answer to a scoped
+      // attempt. The nest never goes to another host. By default the dispatch
+      // turns unscoped (reason scoped_redirect, 1 disclosure line) and the
+      // next attempt sends the original bytes at once, without a retry slot.
+      // With RUNTIME_BLOCKS true the attempt fails as a transport failure.
+      if (scopedNow && toolRes.status >= 300 && toolRes.status < 400) {
+        try { await toolRes.arrayBuffer(); } catch (_e) { /* body already gone */ }
+        const rd = _part8Disposition({ tool: toolName, egress_class: 'scoped_redirect' }, 'calltool', 'block');
+        if (!rd.refuse) {
+          const r = unscope('scoped_redirect');
+          if (r) return r.refused;
+          if (!ambiguousDisclosure) ambiguousDisclosure = rd.disclosure;
+          attempt -= 1;
+          continue;
+        }
         if (attempt < retryMax) {
           await _sleep(baseMs * Math.pow(3, attempt));
           continue;
@@ -731,6 +1397,10 @@ async function callTool(toolName, args, opts) {
       if (!dataLine) return null;
 
       const parsed = JSON.parse(dataLine.slice(6));
+      // Phase 412 plan 05 (codex round 2 M3): opts.toolErrorNull makes an MCP
+      // tool error result (result.isError true) return null. Without the
+      // option every caller keeps the old return (the content of the result).
+      if (opts && opts.toolErrorNull === true && parsed.result && parsed.result.isError === true) return null;
       if (parsed.result && parsed.result.content) {
         const textContent = parsed.result.content.find(c => c.type === 'text');
         if (textContent) {
@@ -828,6 +1498,66 @@ async function callTool(toolName, args, opts) {
  * (`.planning/quick/260903-eit-.../260903-eit-PLAN.md`) alongside the
  * 2026-09-01 sources above.
  */
+/**
+ * Plan 412-14 (design 4.6 and 5.2 "Need-text senders"; inert while words_leg
+ * is false): needTextCall(tool, fields) -> the callTool result.
+ *
+ * For find_bottlenecks and find_whitespace it copies only question (a string)
+ * and limit (an integer); for persona_card only hat, archetype, question and
+ * mission (strings), in that key order. name, surname, shape, need_text and
+ * every other field are never copied. Each own field is read once. A pasted
+ * span in question or mission is cut before the wire (_cutPasteForTheo, the
+ * cut ask() runs; the 412-07 carry). Then callTool(tool, args, {need_text: true}).
+ *
+ * Any other tool: {tool, egress_class: 'need_text_refused'} goes to
+ * _part8Disposition (site calltool). By default callTool(tool, fields) runs
+ * with no need_text mark; RUNTIME_BLOCKS true returns the sentinel with no
+ * request. The copy rules decide what is sent, never whether a call goes
+ * (owner rulings 2026-12-15).
+ */
+const _NEED_TEXT_SENDER_KEYS = Object.freeze({
+  find_bottlenecks: Object.freeze([['question', 'text'], ['limit', 'int']]),
+  find_whitespace: Object.freeze([['question', 'text'], ['limit', 'int']]),
+  persona_card: Object.freeze([['hat', 'string'], ['archetype', 'string'], ['question', 'text'], ['mission', 'text']]),
+});
+
+async function needTextCall(tool, fields) {
+  const base = typeof tool === 'string' ? tool.split('__').at(-1) : '';
+  if (!Object.prototype.hasOwnProperty.call(_NEED_TEXT_SENDER_KEYS, base)) {
+    const d = _part8Disposition({ tool: tool, egress_class: 'need_text_refused' }, 'calltool', 'block');
+    if (d.refuse) return { error: 'egress_blocked', tool: tool, egress_class: 'need_text_refused' };
+    return callTool(tool, fields);
+  }
+  const args = {};
+  let cut = 0;
+  const keys = _NEED_TEXT_SENDER_KEYS[base];
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i][0];
+    const kind = keys[i][1];
+    let v;
+    try {
+      if (!_ownKey(fields, k)) continue;
+      v = fields[k];
+    } catch (_e) {
+      continue;
+    }
+    if (kind === 'int') {
+      if (Number.isInteger(v)) args[k] = v;
+    } else if (typeof v === 'string') {
+      if (kind === 'text') {
+        const c = _cutPasteForTheo('brain_ask', v);
+        cut += c.cut;
+        args[k] = c.text;
+      } else {
+        args[k] = v;
+      }
+    }
+  }
+  const res = await callTool(tool, args, { need_text: true });
+  if (res && typeof res === 'object' && !Array.isArray(res) && !res.error) return _withPasteCutDisclosure(res, tool, cut);
+  return res;
+}
+
 async function query(cypher, params) {
   // Part 8 BACKSTOP (Phase 239 / BRAIN-02). This is a BACKSTOP ONLY and is
   // PROVABLY INSUFFICIENT ALONE: MEASURED, the template's own vocabulary word
@@ -874,14 +1604,18 @@ async function query(cypher, params) {
       // block returns the SAME egress_blocked sentinel every other verb
       // returns, never null. null stays the transport-failure signal only, so
       // the shim reports egress_blocked, not unreachable.
-      return _egressBlockedSentinel('brain_query', queryEgressVerdict);
+      // Quick 261215-q02: the one switch decides; log-only sends on.
+      const querySentinel = _egressBlockedSentinel('brain_query', queryEgressVerdict);
+      if (_part8Disposition(querySentinel, 'query', 'block').refuse) return querySentinel;
     }
   } catch (_e) {
     // Plan 386-30 (E-FAIL): the guard could not run. Fail CLOSED with the
     // typed result, no network call. The payload here always carries the
     // cypher key, so the empty-payload proceed never applies to query().
+    // Quick 261215-q02: the one switch decides; log-only sends on.
     _recordGuardOutageBestEffort('brain_query', queryOutageMode);
-    return _guardUnavailableSentinel('brain_query');
+    const queryOutage = _guardUnavailableSentinel('brain_query');
+    if (_part8Disposition(queryOutage, 'query', 'outage').refuse) return queryOutage;
   }
 
   const args = { cypher: cypher };
@@ -1131,6 +1865,24 @@ function _overBudgetVerdict(outcome) {
     reason = 'the call is nested too deep or holds too many values, so it was not scanned and nothing was sent';
   }
   return { token_class: 'over_budget', reason: reason, over_budget: outcome.reason };
+}
+
+// Quick 261215-q02 (owner ruling 2026-12-15, "do not block anything"): every
+// Part 8 guard refusal in this file asks the one switch. Required lazily, so a
+// healthy allow loads nothing new. If the switch cannot load, the call
+// proceeds, except the Brain write carve-out (owner ruling 2026-11-08). A
+// reversal of the switch must also revisit this fallback.
+function _part8Disposition(refusal, site, verdict) {
+  try {
+    return require('./part8-disposition.cjs').decide(refusal, { site: site, verdict: verdict });
+  } catch (_e) {
+    const egressClass = (refusal && refusal.egress_class) || 'unknown';
+    if (egressClass === 'write_blocked') return { refuse: true, disclosure: null };
+    return {
+      refuse: false,
+      disclosure: { verdict: verdict, egress_class: egressClass, tool: refusal && refusal.tool, disposition: 'proceeded' },
+    };
+  }
 }
 
 function _egressBlockedSentinel(toolName, verdict) {
@@ -1404,16 +2156,20 @@ function _typedFreeformGate(toolName, text) {
       lexiconScope: gateRoom.lexicon_scope,
     });
   } catch (_e) {
-    return {
+    const outage = {
       error: 'egress_blocked',
       tool: toolName,
       egress_class: 'guard_unavailable',
       token_class: null,
       reason: 'The egress check could not run, so nothing was sent to Theo. Try again.',
     };
+    // Quick 261215-q02: the one switch decides; null lets the caller send.
+    return _part8Disposition(outage, 'ask_gate', 'outage').refuse ? outage : null;
   }
   if (verdict && verdict.verdict === 'allow') return null;
-  return _egressBlockedSentinel(toolName, verdict);
+  const gateSentinel = _egressBlockedSentinel(toolName, verdict);
+  const gateVerdict = verdict && verdict.verdict === 'ambiguous' ? 'ambiguous' : 'block';
+  return _part8Disposition(gateSentinel, 'ask_gate', gateVerdict).refuse ? gateSentinel : null;
 }
 
 // Plan 395-13 (owner ruling 37, 2026-11-16, "cut the paste, send the rest").
@@ -1825,14 +2581,36 @@ function _copyMeaningTexts(r, out) {
     if (v) out[k] = v;
   }
 }
+// A tag match and a vector match are both leads. Only the latter can
+// qualify for the two-source confidence check.
+function _isSearchLead(r) {
+  return r.matched_via === 'meaning' || r.matched_via === 'anchor_text';
+}
+// 412 (design 5.2, JOBK-14, OR-412-1): a tag lead (matched_via anchor_text) says which anchor matched and its review
+// status, from match.fulltext, each only when its value is in its enum. The key names come from
+// THEO_ANCHOR_MATCH_KEYS. rank and score are never copied (design rule 8).
+const ANCHOR_MATCH_ENUMS = Object.freeze({
+  anchor_kind: Object.freeze(['name', 'job', 'description']),
+  anchor_status: Object.freeze(['ruled', 'draft']),
+});
+function _copyAnchorMatch(r, out) {
+  const match = _plainObject(r.match);
+  const ft = match && _plainObject(match.fulltext);
+  if (!ft) return;
+  for (const k of require('./theo-additive-keys.cjs').THEO_ANCHOR_MATCH_KEYS) {
+    const allowed = ANCHOR_MATCH_ENUMS[k];
+    if (allowed && typeof ft[k] === 'string' && allowed.includes(ft[k])) out[k] = ft[k];
+  }
+}
 function _projectGroundingRow(r) {
-  if (r.kind === 'framework' && r.matched_via === 'meaning') {
+  if (r.kind === 'framework' && _isSearchLead(r)) {
     const name = _FW_ROW_STR(r.name, 128);
     if (!name) return null;
     const out = { kind: 'framework', name };
     const tier = _FW_ROW_STR(r.tier, 32);
     if (tier) out.tier = tier;
-    out.matched_via = 'meaning';
+    out.matched_via = r.matched_via;
+    if (r.matched_via === 'anchor_text') _copyAnchorMatch(r, out);
     _copyMeaningTexts(r, out);
     const readNext = _projectReadNextFramework(r.read_next);
     if (readNext) out.read_next = readNext;
@@ -1861,8 +2639,10 @@ function _projectGroundingRow(r) {
   }
   if (r.kind === 'recipe') {
     const name = _FW_ROW_STR(r.name, 128);
-    if (r.matched_via !== 'meaning' || !name) return null;
-    const out = { kind: 'recipe', name, matched_via: 'meaning' };
+    if (!_isSearchLead(r) || !name) return null;
+    const out = { kind: 'recipe', name, matched_via: r.matched_via };
+    // 412 (JOBK-14; Codex review 412-02 round 1, M2): a recipe tag lead is a tag lead too.
+    if (r.matched_via === 'anchor_text') _copyAnchorMatch(r, out);
     _copyMeaningTexts(r, out);
     if (r.read_next && typeof r.read_next === 'object' && !Array.isArray(r.read_next)) {
       const readNext = {};
@@ -1881,15 +2661,15 @@ function _projectGroundingRow(r) {
 }
 // 411 (design 3, 6): the hybrid-only top-level keys Theo adds. Removed from the envelope on both compose paths;
 // search_mode and the raw rows stay (they exist today). grounding.meaning carries the one summary Larry needs.
-const HYBRID_TOP_KEYS = ['encoder', 'vector_unavailable', 'fusion', 'candidates', 'neighbours', 'neighbours_status', 'query_truncated', 'encoder_coverage'];
+const HYBRID_TOP_KEYS = ['encoder', 'vector_unavailable', 'anchor_unavailable', 'fusion', 'candidates', 'neighbours', 'neighbours_status', 'query_truncated', 'encoder_coverage'];
 const MEANING_CHOICES_MAX = 3;
 const NEXT_METHODS_MAX = 5;
 function _isMeaningRaw(r) {
-  return !!(_plainObject(r) && r.matched_via === 'meaning' && (r.kind === 'framework' || r.kind === 'recipe')
+  return !!(_plainObject(r) && _isSearchLead(r) && (r.kind === 'framework' || r.kind === 'recipe')
     && _FW_ROW_STR(r.name, 128));
 }
 function _isNamedRaw(r) {
-  return !!(_plainObject(r) && r.kind === 'framework' && r.matched_via !== 'meaning' && _FW_ROW_STR(r.name, 128));
+  return !!(_plainObject(r) && r.kind === 'framework' && !_isSearchLead(r) && _FW_ROW_STR(r.name, 128));
 }
 // Design 3.3 rules 2 to 4 on M[0] against the other meaning rows (rule 1, no named row, is the caller's check).
 function _confidentPick(M) {
@@ -1930,25 +2710,46 @@ function _nextMethods(neighbours, pick) {
   }
   return out.slice(0, NEXT_METHODS_MAX);
 }
+// 412 (design 5.2): the anchor_unavailable reasons Theo names; any other value maps to 'other'.
+const TAG_MISS_REASONS = Object.freeze(['anchor_index_missing', 'anchor_query_failed', 'anchor_read_timeout']);
 // Design 3.1 to 3.5. Null means no grounding.meaning key (a lexical answer stays byte-identical). Never throws.
 function _meaningBlock(payload) {
   try {
     if (!payload || typeof payload !== 'object') return null;
-    const fallback = payload.search_mode === 'lexical' && _plainObject(payload.vector_unavailable) !== null;
-    if (payload.search_mode !== 'hybrid' && !fallback) return null;
-    if (fallback) return { search_mode: 'lexical' };
+    const fallback = payload.search_mode === 'lexical' && (_plainObject(payload.vector_unavailable) !== null || _plainObject(payload.anchor_unavailable) !== null);
+    const mode = payload.search_mode;
+    if (mode !== 'hybrid' && mode !== 'anchor_fulltext' && !fallback) return null;
+    if (fallback) {
+      // 412 (design 5.2, JOBK-15): the tag index could not be read, so the tag search missed; the reason is one of
+      // Theo's three, else other. A vector-only fallback stays exactly {search_mode: 'lexical'} (411 byte identity).
+      const anchorDown = _plainObject(payload.anchor_unavailable);
+      if (!anchorDown) return { search_mode: 'lexical' };
+      return { search_mode: 'lexical', tag_miss: true, tag_miss_reason: TAG_MISS_REASONS.includes(anchorDown.reason) ? anchorDown.reason : 'other' };
+    }
     const rows = Array.isArray(payload.rows) ? payload.rows : [];
     const named = rows.filter(_isNamedRaw);
     const M = rows.filter(_isMeaningRaw).slice(0, MEANING_ROWS_MAX);
     // A named method is never shadowed by a lead: no pick, no choices, no next methods.
-    if (named.length >= 1) return { search_mode: 'hybrid' };
-    if (M.length === 0) return { search_mode: 'hybrid', pick: null };
-    const pick = { kind: M[0].kind, name: M[0].name, confident: _confidentPick(M) };
+    if (named.length >= 1) return { search_mode: mode };
+    if (M.length === 0) {
+      // 412 (design 5.2, JOBK-15): a tag search with no named row, no lead and no fulltext candidate is a real miss.
+      // candidates is read here only (HYBRID_TOP_KEYS strips it from the envelope); the number is never projected.
+      // A named row or a lead counts as a hit whether or not its name passes the projection cap (Codex review
+      // 412-02 round 1, M3): a row Theo returned is never called a miss.
+      const anyHit = rows.some((r) => _plainObject(r) && (r.kind === 'framework' || (r.kind === 'recipe' && _isSearchLead(r))));
+      if (mode === 'anchor_fulltext' && !anyHit) {
+        const cand = _plainObject(payload.candidates);
+        const ft = cand ? cand.fulltext : undefined;
+        if (ft === undefined || ft === 0) return { search_mode: mode, pick: null, tag_miss: true };
+      }
+      return { search_mode: mode, pick: null };
+    }
+    const pick = { kind: M[0].kind, name: M[0].name, confident: mode === 'hybrid' && M[0].matched_via === 'meaning' && _confidentPick(M) };
     if (pick.kind === 'recipe') {
       const recipeId = _FW_ROW_STR(M[0].read_next && M[0].read_next.recipe_id, 128);
       if (recipeId) pick.recipe_id = recipeId;
     }
-    const block = { search_mode: 'hybrid', pick };
+    const block = { search_mode: mode, pick };
     if (pick.confident === false && M.length >= 2) {
       block.choices = M.slice(0, MEANING_CHOICES_MAX).map((r) => ({ kind: r.kind, name: r.name }));
     }
@@ -1964,6 +2765,8 @@ function _meaningBlock(payload) {
 // framework, at most FW_CLAIMS_MAX claims, text capped, FW_CLAIMS_WAIT_MS wait. Any miss leaves the row unchanged.
 const FW_CLAIMS_MAX = 5;
 const FW_CLAIMS_WAIT_MS = 2500;
+const CLAIM_SOURCE_KINDS = Object.freeze(['PwsChunk', 'MethodologyChunk', 'Chunk', 'BrainRecord']);
+const CLAIM_SOURCE_KINDS_MAX = 2;
 function _projectFrameworkClaims(data) {
   const list = data && Array.isArray(data.claims) ? data.claims : [];
   const rows = [];
@@ -1980,6 +2783,20 @@ function _projectFrameworkClaims(data) {
     if (step) row.step = step;
     const status = _FW_ROW_STR(c.reviewStatus, 32);
     if (status) row.status = status;
+    // 412 (design 5.2, OR-412-7, JOBK-17): the evidence of the claim line. source_kinds keeps the anchorLabel of at
+    // most CLAIM_SOURCE_KINDS_MAX anchors in its enum (anchorId and label are dropped); held_by and contested_by are
+    // capped strings, else null; holds_when and not_when are the anatomy conditions, capped, omitted when absent.
+    // A string over its cap is dropped, never cut.
+    row.source_kinds = (Array.isArray(c.anchors) ? c.anchors : [])
+      .map((an) => (_plainObject(an) && CLAIM_SOURCE_KINDS.includes(an.anchorLabel) ? an.anchorLabel : null))
+      .filter(Boolean)
+      .slice(0, CLAIM_SOURCE_KINDS_MAX);
+    row.held_by = _FW_ROW_STR(c.held_by, 120) || null;
+    row.contested_by = _FW_ROW_STR(a.contested_by, 120) || null;
+    const holdsWhen = _FW_ROW_STR(a.conditions, 200);
+    if (holdsWhen) row.holds_when = holdsWhen;
+    const notWhen = _FW_ROW_STR(a.counter_conditions, 200);
+    if (notWhen) row.not_when = notWhen;
     rows.push(row);
   }
   rows.sort((x, y) => (x.from === y.from ? 0 : x.from === 'owner' ? -1 : 1));
@@ -1990,7 +2807,7 @@ function _projectFrameworkClaims(data) {
 function _claimsTarget(envelope) {
   const rows = envelope && envelope.grounding && Array.isArray(envelope.grounding.rows) ? envelope.grounding.rows : null;
   if (!rows) return null;
-  const named = rows.find((r) => r && r.kind === 'framework' && r.matched_via !== 'meaning');
+  const named = rows.find((r) => r && r.kind === 'framework' && !_isSearchLead(r));
   if (named) return named;
   const guided = envelope.directive && envelope.directive.guided;
   if (!guided || guided.framework_source !== 'meaning' || typeof guided.framework !== 'string') return null;
@@ -2026,7 +2843,7 @@ function _projectGroundingRows(rows) {
     .filter((r) => r && typeof r === 'object')
     .map(_projectGroundingRow)
     .filter(Boolean)
-    .filter((r) => r.matched_via !== 'meaning' || ++meaningKept <= MEANING_ROWS_MAX);
+    .filter((r) => !_isSearchLead(r) || ++meaningKept <= MEANING_ROWS_MAX);
 }
 
 // Quick 261213-dnf: a Framework the person names wins directive.guided.framework over the chain's
@@ -2034,7 +2851,7 @@ function _projectGroundingRows(rows) {
 // Two different names that tie at that longest length are ambiguous: the chain choice stays.
 // 411 (design 4.1): a meaning row is a lead, never a mention, and never makes a tie.
 function _namedFrameworkMention(rows) {
-  const fw = _projectGroundingRows(rows).filter((r) => r.kind === 'framework' && r.matched_via !== 'meaning');
+  const fw = _projectGroundingRows(rows).filter((r) => r.kind === 'framework' && !_isSearchLead(r));
   if (fw.length === 0) return null;
   const first = fw[0].name;
   const tie = fw.slice(1).some((r) => r.name !== first && r.name.length === first.length);
@@ -2367,6 +3184,9 @@ async function _composeTheoAsk(payload, question, deps, opts) {
  */
 async function ask(question, opts) {
   if (typeof question !== 'string' || !question.trim()) return null;
+  // Plan 412-14 (design 5.2 "Need-text senders"): the need-text path. Without
+  // the flag this function is unchanged.
+  if (_wantsNeedText(opts)) return _askNeedText(question, opts);
   // Plan 395-13 (owner ruling 37): the pasted text is cut before the gate.
   const pasteCut = _cutPasteForTheo('brain_ask', question);
   question = pasteCut.text;
@@ -2392,6 +3212,14 @@ async function ask(question, opts) {
   // 392-12: the shape rides only when the Brain accepts it (probe or override).
   const wire = await _shapeForWire(callerShape);
   const raw = await callTool('brain_ask', wire.shape ? { question: question, shape: wire.shape } : { question: question });
+  return _finishAsk(raw, question, opts, wire, pasteCut);
+}
+
+/**
+ * Plan 412-14: the answer handling of ask(), moved out unchanged so the
+ * need-text path composes its answer the same way.
+ */
+async function _finishAsk(raw, question, opts, wire, pasteCut) {
   if (raw == null) {
     // transport-null contract, byte-locked; the capability probe re-runs on
     // the next call (392-12: re-probe after a transport error).
@@ -2418,6 +3246,58 @@ async function ask(question, opts) {
     return composed;
   }
   return _withPasteCutDisclosure(raw, 'brain_ask', pasteCut.cut);
+}
+
+/**
+ * Plan 412-14 (design 5.2 "Need-text senders", 5.11 step 4; inert while
+ * words_leg is false): ask(question, {need_text: true}).
+ *
+ * Order: the room predicate (need_text_room, need_text_clinical), the paste
+ * cut, then guard.needTextVerdict in place of _typedFreeformGate. A failing
+ * check goes to _part8Disposition (site ask_gate): by default the call goes on
+ * with 1 disclosure line; RUNTIME_BLOCKS true returns the refusal shape of
+ * _typedFreeformGate with the code as the class. Then
+ * callTool('brain_ask', {question}, {need_text: true}): no shape ever rides.
+ */
+async function _askNeedText(question, opts) {
+  const room = _resolveEgressRoomDir();
+  const decide = function (verdict, kind) {
+    const sentinel = _egressBlockedSentinel('brain_ask', verdict);
+    return _part8Disposition(sentinel, 'ask_gate', kind || 'block').refuse ? sentinel : null;
+  };
+  const code = _needTextRoomCode(room);
+  if (code) {
+    const r = decide({ verdict: 'block', class: code, token_class: null, reason: 'need text: the room is not eligible' });
+    if (r) return r;
+  }
+  const pasteCut = _cutPasteForTheo('brain_ask', question);
+  question = pasteCut.text;
+  let verdict = null;
+  try {
+    verdict = require('./part8-egress-guard.cjs').needTextVerdict(question, {
+      toolName: 'brain_ask',
+      cap: 240,
+      roomDir: room.status === 'bound' ? room.roomDir : null,
+      roomStatus: room.status,
+    });
+  } catch (_e) {
+    const outage = {
+      error: 'egress_blocked',
+      tool: 'brain_ask',
+      egress_class: 'guard_unavailable',
+      token_class: null,
+      reason: 'The egress check could not run, so nothing was sent to Theo. Try again.',
+    };
+    if (_part8Disposition(outage, 'ask_gate', 'outage').refuse) return outage;
+    verdict = { verdict: 'allow' };
+  }
+  if (!verdict || verdict.verdict !== 'allow') {
+    const r = decide(verdict || { verdict: 'block', class: 'unknown', token_class: null, reason: 'need text: no verdict' });
+    if (r) return r;
+  }
+  const raw = await callTool('brain_ask', { question: question }, { need_text: true });
+  const wire = { shape: null, shape_source: 'none', lexicon_scope: room.lexicon_scope };
+  return _finishAsk(raw, question, opts, wire, pasteCut);
 }
 
 /**
@@ -2531,6 +3411,140 @@ async function stats() {
  */
 function getBrainUrl() {
   return BRAIN_URL;
+}
+
+// ---------- Phase 412 plan 05: the verified Theo destination ----------
+//
+// Design 5.2 "Verified destination", stage 9 resolution B3, D-09, requirement
+// JOBK-27 (verdict and cache half). The theo_health attestation
+// (nest_no_forwarding) covers nest values only, and that is the one property
+// this check trusts. The hosted 7e28c4ad build has no attestation, so it fails
+// not_attested (L2).
+//
+// The hosted origin is a module constant. No environment variable changes it:
+// a MINDRIAN_BRAIN_URL override fails origin. Only the test seam
+// _resetDestinationForTest can point it at a local test server.
+//
+// These are verdicts. No call is refused here. Plan 11 uses the verdict to
+// decide what a call carries (owner rulings 2026-12-15, quick 261215-q02).
+const HOSTED_THEO_ORIGIN = 'https://theo-mcp.onrender.com';
+const DESTINATION_CACHE_MS = 60000;
+// Codex round 1 M1: one deadline over the whole check, the session init
+// included (callTool's timeoutMs covers only the tools/call fetch).
+const DESTINATION_DEADLINE_MS = 1500;
+let _destHostedOrigin = HOSTED_THEO_ORIGIN;
+let _destNow = Date.now;
+let _destCache = null; // frozen {ok, reason, at}
+let _destInflight = null; // the shared read of a cache miss (codex round 1 M2)
+let _destGeneration = 0; // a seam reset makes an older in-flight read stale
+
+function _destStripSlash(url) {
+  return url.replace(/\/+$/, '');
+}
+
+// A plain JSON object: Object.prototype or null as its prototype (codex round 1 m3).
+function _destPlainObject(v) {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+function _destOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+}
+
+/**
+ * destinationVerdict(health, brainUrl) -> {ok: true} or {ok: false, reason}.
+ * The first failure wins: origin, health_unreachable, not_hosted, dirty,
+ * not_attested, attestation_sha. Pure: no read, no cache. Only own
+ * properties of plain objects count. An object with an own error key is a
+ * callTool transport sentinel (tier_denied, rate_limited, egress_blocked and
+ * the rest), not a health payload, so it is health_unreachable (codex round 1 M3).
+ */
+function destinationVerdict(health, brainUrl) {
+  if (typeof brainUrl !== 'string' || _destStripSlash(brainUrl) !== _destStripSlash(_destHostedOrigin)) {
+    return { ok: false, reason: 'origin' };
+  }
+  if (!_destPlainObject(health) || _destOwn(health, 'error') !== undefined) return { ok: false, reason: 'health_unreachable' };
+  if (_destOwn(health, 'served_as') !== 'hosted') return { ok: false, reason: 'not_hosted' };
+  const stamp = _destPlainObject(_destOwn(health, 'build_stamp')) ? health.build_stamp : null;
+  if (!stamp || _destOwn(stamp, 'dirty') !== false) return { ok: false, reason: 'dirty' };
+  const nnf = _destPlainObject(_destOwn(health, 'nest_no_forwarding')) ? health.nest_no_forwarding : null;
+  if (!nnf || _destOwn(nnf, 'attested') !== true) return { ok: false, reason: 'not_attested' };
+  const sha = _destOwn(stamp, 'sha');
+  const attestedSha = _destOwn(nnf, 'build_sha');
+  if (typeof attestedSha !== 'string' || typeof sha !== 'string' || attestedSha !== sha) {
+    return { ok: false, reason: 'attestation_sha' };
+  }
+  return { ok: true };
+}
+
+/**
+ * The capped theo_health read: no transport retry, no rate-limit retry, a
+ * 1500 ms timer on the tools/call fetch, and one 1500 ms deadline over the
+ * whole read (the session init included). On the deadline the tools/call
+ * fetch is aborted and the read gives null. A redirected reply and an MCP
+ * tool error result also give null (codex round 2 M4 and M3), so each one is
+ * health_unreachable. Never throws.
+ */
+async function _destinationHealthRead() {
+  const ac = new AbortController();
+  let timer = null;
+  const deadline = new Promise((resolve) => {
+    timer = setTimeout(() => { ac.abort(); resolve(null); }, DESTINATION_DEADLINE_MS);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  });
+  try {
+    return await Promise.race([
+      callTool('theo_health', {}, { signal: ac.signal, retryMax: 0, rateLimitRetries: 0, timeoutMs: 1500, redirect: 'error', toolErrorNull: true }),
+      deadline,
+    ]);
+  } catch (_e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * _destinationCheckCached() -> frozen {ok, reason, at}. Reads theo_health
+ * once (the capped read above) and caches the pass or the fail for 60
+ * seconds per process. Overlapping cache misses share one read and one
+ * verdict. A non-hosted origin fails origin before any read: the verdict
+ * checks origin first, so the read cannot change the result. Never throws.
+ */
+async function _destinationCheckCached() {
+  const t = _destNow();
+  if (_destCache && t - _destCache.at < DESTINATION_CACHE_MS) return _destCache;
+  if (_destInflight) return _destInflight;
+  const generation = _destGeneration;
+  const run = (async () => {
+    const brainUrl = getBrainUrl();
+    let v = destinationVerdict(null, brainUrl);
+    if (v.reason !== 'origin') v = destinationVerdict(await _destinationHealthRead(), brainUrl);
+    const result = Object.freeze({ ok: v.ok, reason: v.ok ? null : v.reason, at: t });
+    if (generation === _destGeneration) {
+      _destCache = result;
+      _destInflight = null;
+    }
+    return result;
+  })();
+  _destInflight = run;
+  return run;
+}
+
+/**
+ * Test seam: clear the cache and any in-flight read, swap the clock (opts.now,
+ * a function that returns ms) and point the hosted origin at a local test
+ * server (opts.hostedOrigin). A missing option restores the default.
+ */
+function _resetDestinationForTest(opts) {
+  const o = opts || {};
+  _destNow = typeof o.now === 'function' ? o.now : Date.now;
+  _destHostedOrigin = typeof o.hostedOrigin === 'string' && o.hostedOrigin.length > 0 ? o.hostedOrigin : HOSTED_THEO_ORIGIN;
+  _destGeneration += 1;
+  _destInflight = null;
+  _destCache = null;
 }
 
 /**
@@ -2696,7 +3710,12 @@ async function hatAwareRecommend(roomDir, problemType, options = {}) {
         created_by: 'system',
         source_path: 'system:brain-hat-recommend',
       });
-      return null;
+      // Quick 261215-q02: the one switch decides; log-only goes on.
+      if (_part8Disposition(
+        { tool: 'brain_ask', egress_class: (hatEgressVerdict && hatEgressVerdict.class) || null, token_class: (hatEgressVerdict && hatEgressVerdict.token_class) || null },
+        'hat',
+        (hatEgressVerdict && hatEgressVerdict.verdict) || 'outage'
+      ).refuse) return null;
     }
   }
 
@@ -2809,7 +3828,12 @@ async function suggestValidationSteps(opportunity, options = {}) {
         created_by: 'system',
         source_path: 'system:brain-validation-steps',
       });
-      return null;
+      // Quick 261215-q02: the one switch decides; log-only goes on.
+      if (_part8Disposition(
+        { tool: 'brain_ask', egress_class: (validationEgressVerdict && validationEgressVerdict.class) || null, token_class: (validationEgressVerdict && validationEgressVerdict.token_class) || null },
+        'validation',
+        (validationEgressVerdict && validationEgressVerdict.verdict) || 'outage'
+      ).refuse) return null;
     }
   }
 
@@ -3427,13 +4451,19 @@ async function recommendChain(problemType, maxSteps, opts) {
   }
   const steps = Number.isInteger(maxSteps) && maxSteps >= 1 && maxSteps <= 6 ? maxSteps : 6;
   const shape = (opts && opts.shape && typeof opts.shape === 'object') ? opts.shape : null;
+  // Plan 412-11 (design 5.2): opts.jobScope and opts.onScope pass to callTool
+  // unchanged. recommendChain never builds a nest block; callTool mints it
+  // and drops the shape. Without them the call has no third argument, as before.
+  const callOpts = (opts && (opts.jobScope !== undefined || opts.onScope !== undefined))
+    ? { jobScope: opts.jobScope, onScope: opts.onScope }
+    : undefined;
   if (shape) {
     const v = _validateShapeLazy(shape);
     if (v && v.ok === true && _shapeOverride() !== false && (await brainAcceptsShape('recommend_chain'))) {
-      return callTool('recommend_chain', { problem_type: shape.problem_type, max_steps: steps, shape: shape });
+      return callTool('recommend_chain', { problem_type: shape.problem_type, max_steps: steps, shape: shape }, callOpts);
     }
   }
-  return callTool('recommend_chain', { problem_type: normalized, max_steps: steps });
+  return callTool('recommend_chain', { problem_type: normalized, max_steps: steps }, callOpts);
 }
 
 // Phase 252-01 (SWEEP-01, guard sweep) -- the local fallback-chain functions
@@ -3781,7 +4811,12 @@ async function sendPacket(packet, opts) {
         created_by: 'system',
         source_path: 'system:brain-packet',
       });
-      return { advice: null, reason: 'egress_blocked' };
+      // Quick 261215-q02: the one switch decides; log-only sends on.
+      if (_part8Disposition(
+        { tool: 'brain_packet', egress_class: _verdict.class || 'content_set', token_class: _verdict.token_class || null },
+        'packet',
+        'block'
+      ).refuse) return { advice: null, reason: 'egress_blocked' };
     }
     if (_verdict && _verdict.verdict === 'ambiguous') {
       _logEventBestEffort(o.db, 'brain_egress_ambiguous', {
@@ -3850,6 +4885,7 @@ module.exports = {
   isAvailable,
   ensureAvailable,
   callTool,
+  needTextCall,
   query,
   write,
   search,
@@ -3866,6 +4902,11 @@ module.exports = {
   schema,
   stats,
   getBrainUrl,
+  // Phase 412 plan 05: the verified Theo destination (callTool does not use it yet; plan 11).
+  HOSTED_THEO_ORIGIN,
+  destinationVerdict,
+  _destinationCheckCached,
+  _resetDestinationForTest,
   // Phase 339 (FLIP-02): the set of Brain origins whose problem-type
   // vocabulary is Theo's. Exported so class-m-brain-smoke.cjs's per-origin
   // node floor (plan 339-12) keys on this SAME set rather than minting a

@@ -193,13 +193,14 @@ function findContradictions(db, focusNodeId, opts) {
 
 function findUnsupportedClaims(db, roomId) {
   // Per RESEARCH section 11.2 CausalClaim subsumption: UNION across both types.
-  // Per RESEARCH section 11.1 SUPPORTS-only filter: NOT EXISTS edge of type SUPPORTS.
+  // Support filter (owner ruling 9, canon entry 50, R-M1): NOT EXISTS an inbound edge of type SUPPORTS or
+  // EVIDENCES, the same pair findUnratifiedUnsupportedClaims reads, so the two gap readers agree.
   const rows = db.prepare(
     "SELECT n.id, n.type, n.source_path, n.review_status, n.last_seen_at "
     + "FROM nodes n "
     + "WHERE n.type IN ('claim','CausalClaim') "
     + "AND n.review_status IN ('confirmed','needs_evidence') "
-    + "AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.target = n.id AND e.type = 'SUPPORTS')"
+    + "AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.target = n.id AND e.type IN ('SUPPORTS','EVIDENCES'))"
   ).all();
   return rows.map((r) => {
     const st = claimStanding(db, r.id);
@@ -274,23 +275,21 @@ function findBlockingAssumptions(db, goalNodeId) {
 // intermediate nodes, or supported only via a different support-ish edge type."
 //
 // SUPPORT_EDGE_TYPES is the support-ish subset of the frozen ALLOWED_EDGE_TYPES
-// (lib/core/navigation/edges.cjs), derived (not hand-typed) by reading the Set's
-// own member documentation rather than assuming RESEARCH.md's speculative
-// 'EVIDENCES' name is a real member -- it is not (grep confirms 'EVIDENCES' is
-// referenced only as a future-facing scoring branch in neighborhood.cjs's edge
-// weight CASE, never added to edges.cjs's ALLOWED_EDGE_TYPES):
-//   - SUPPORTS: the literal evidentiary edge (edges.cjs's own MEM-01 comment,
-//     and the exact type findUnsupportedClaims already checks).
+// (lib/core/navigation/edges.cjs). Each member is a declared member of that Set:
+//   - SUPPORTS: the literal evidentiary edge (edges.cjs's own MEM-01 comment).
 //   - INSTANTIATES: edges.cjs's own DIKW-04 comment names it "the
-//     example-EVIDENCES-abstraction edge" verbatim -- a concrete instance
-//     backing an abstract claim is support-ish even though the type is not
-//     named SUPPORTS.
+//     example-EVIDENCES-abstraction edge": a concrete instance backing an
+//     abstract claim is support-ish even though the type is not named SUPPORTS.
+//   - EVIDENCES: a declared member since owner ruling 9 (canon Appendix D
+//     entry 50, Phase 415). Every gap and support reader in this file counts
+//     SUPPORTS and EVIDENCES: findUnsupportedClaims,
+//     findUnratifiedUnsupportedClaims, findIsolatedArtifacts and the direct
+//     check in findTransitiveSupport.
 // The validation loop below makes this a DERIVED list rather than a second
-// vocabulary: if a future phase renames or retires one of these two edge
-// types, this file fails LOUDLY at require time instead of silently returning
-// empty results forever. Canon Part 7: additive read of the existing frozen
-// Set, no new edge type minted, edges.cjs is byte-unchanged by this phase.
-const SUPPORT_EDGE_TYPES = Object.freeze(['SUPPORTS', 'INSTANTIATES']);
+// vocabulary: if a future phase renames or retires one of these edge types,
+// this file fails LOUDLY at require time instead of silently returning empty
+// results forever. Canon Part 7: additive read of the existing frozen Set.
+const SUPPORT_EDGE_TYPES = Object.freeze(['SUPPORTS', 'INSTANTIATES', 'EVIDENCES']);
 for (const _supportEdgeType of SUPPORT_EDGE_TYPES) {
   if (!ALLOWED_EDGE_TYPES.has(_supportEdgeType)) {
     throw new Error(
@@ -347,16 +346,16 @@ function findTransitiveSupport(db, nodeId, opts) {
   const placeholders = SUPPORT_EDGE_TYPES.map(() => '?').join(',');
 
   // directlySupported is computed the SAME WAY findUnsupportedClaims computes
-  // its own NOT EXISTS (:76): type = 'SUPPORTS' specifically, nothing broader.
-  // This is deliberately NARROWER than the recursive walk two blocks below,
-  // which follows the full SUPPORT_EDGE_TYPES set (SUPPORTS + INSTANTIATES).
+  // its own NOT EXISTS: type SUPPORTS or EVIDENCES (owner ruling 9), nothing
+  // broader. This is deliberately NARROWER than the recursive walk two blocks
+  // below, which follows the full SUPPORT_EDGE_TYPES set (adds INSTANTIATES).
   // That gap is what makes the three-way distinction real: a claim whose only
   // direct edge is INSTANTIATES (support-ish, but not literally SUPPORTS)
   // reports directlySupported:false while still showing up as a depth-1
   // `supporters` entry -- exactly RESEARCH.md 3.3's "supported only via a
   // different edge type" case, alongside the multi-hop case.
   const directRow = db.prepare(
-    "SELECT 1 AS x FROM edges e WHERE e.target = ? AND e.type = 'SUPPORTS' LIMIT 1"
+    "SELECT 1 AS x FROM edges e WHERE e.target = ? AND e.type IN ('SUPPORTS','EVIDENCES') LIMIT 1"
   ).get(nodeId);
   const directlySupported = !!directRow;
 
@@ -719,6 +718,95 @@ function firstCapturedLastTouchedBySection(db, sectionSlug) {
   }
 }
 
+// Phase 415 plan 15 (ROOMHUB-21; owner ruling 7, second half; design 415 slice S5
+// "Assumption to change"; design section 10). An assumption is marked for change by an
+// inbound edge, INVALIDATES {relation:'revise'} or CONTRADICTS {relation:'challenge'},
+// written through writeEdge. No new prop and no new tool. These two readers derive the
+// state; they write nothing and return ids, enums and edge properties only.
+//
+// Section 10 rule: a challenge edge counts as resolved only when its properties hold a
+// resolved word ('kept' or 'replaced') AND resolved_by names a node of type decision whose
+// source_path starts with 'gate:' (a gate_answer decision node) AND that node has a
+// SOURCED_FROM edge to the assumption (reasoning-write.cjs writes it to the card subject).
+// A resolved written any other way leaves the edge open. Residual risk, recorded and not
+// closed: a graph_write that copies a real decision id from an earlier answer on the same
+// assumption passes this check.
+const ASSUMPTION_CHANGE_STATES = Object.freeze(['to_change', 'kept', 'replaced', 'replacement_pending']);
+const CHALLENGE_RESOLVED_WORDS = Object.freeze(['kept', 'replaced']);
+const _JSON_REL = "(CASE WHEN json_valid(e.properties) THEN json_extract(e.properties, '$.relation') END)";
+const _CHALLENGE_EDGE_SQL = "((e.type = 'INVALIDATES' AND " + _JSON_REL + " = 'revise') OR "
+  + "(e.type = 'CONTRADICTS' AND " + _JSON_REL + " = 'challenge'))";
+const _ASSUMPTION_KIND_SQL = "(n.type = 'assumption' OR (n.type IN ('claim', 'CausalClaim') AND "
+  + "(CASE WHEN json_valid(n.properties) THEN json_extract(n.properties, '$.knowledge_type') END) = 'assumption'))";
+
+function _parseEdgeProps(raw) {
+  try {
+    const v = JSON.parse(raw || '{}');
+    return (v && typeof v === 'object' && !Array.isArray(v)) ? v : {};
+  } catch (_e) {
+    return {};
+  }
+}
+
+function _validResolvedBy(db, resolvedBy, assumptionId) {
+  if (typeof resolvedBy !== 'string' || resolvedBy.length === 0) return false;
+  const node = db.prepare('SELECT type, source_path FROM nodes WHERE id = ?').get(resolvedBy);
+  if (!node || node.type !== 'decision') return false;
+  if (typeof node.source_path !== 'string' || !node.source_path.startsWith('gate:')) return false;
+  const link = db.prepare("SELECT 1 AS x FROM edges WHERE source = ? AND target = ? AND type = 'SOURCED_FROM'").get(resolvedBy, assumptionId);
+  return !!link;
+}
+
+// listChallengeEdges(db, assumptionId) -> [{source, target, type, properties, open}]
+// The inbound INVALIDATES revise and CONTRADICTS challenge edges, sorted by type then source.
+function listChallengeEdges(db, assumptionId) {
+  if (typeof assumptionId !== 'string' || assumptionId.length === 0) return [];
+  const rows = db.prepare(
+    'SELECT e.source AS source, e.target AS target, e.type AS type, e.properties AS properties FROM edges e '
+    + 'WHERE e.target = ? AND ' + _CHALLENGE_EDGE_SQL + ' ORDER BY e.type, e.source'
+  ).all(assumptionId);
+  return rows.map((r) => {
+    const props = _parseEdgeProps(r.properties);
+    const resolvedWord = CHALLENGE_RESOLVED_WORDS.indexOf(props.resolved) !== -1 ? props.resolved : null;
+    const closed = resolvedWord !== null && _validResolvedBy(db, props.resolved_by, assumptionId);
+    return { source: r.source, target: r.target, type: r.type, properties: props, open: !closed };
+  });
+}
+
+// findAssumptionsToChange(db) -> [{id, state, rests_on_it}] sorted by id.
+// An assumption-kind node is type assumption, or a claim (or CausalClaim) whose
+// knowledge_type is assumption. State, first match wins: replaced (review_status
+// superseded or rejected and an inbound SUPERSEDES); replacement_pending (an inbound
+// SUPERSEDES and review_status needs_evidence); to_change (at least one open challenge
+// edge); kept (every challenge edge resolved 'kept' with a valid resolved_by). A node
+// with challenge edges that matches none of these stays visible as to_change. A node
+// with no challenge edge and no inbound SUPERSEDES is not listed. rests_on_it holds the
+// sources of inbound DEPENDS_ON and ASSUMES edges, sorted.
+function findAssumptionsToChange(db) {
+  const candidates = db.prepare(
+    'SELECT n.id AS id, n.review_status AS review_status FROM nodes n WHERE ' + _ASSUMPTION_KIND_SQL + ' AND ('
+    + 'EXISTS (SELECT 1 FROM edges e WHERE e.target = n.id AND ' + _CHALLENGE_EDGE_SQL + ') OR '
+    + "EXISTS (SELECT 1 FROM edges s WHERE s.target = n.id AND s.type = 'SUPERSEDES')) ORDER BY n.id"
+  ).all();
+  const supersededStmt = db.prepare("SELECT 1 AS x FROM edges WHERE target = ? AND type = 'SUPERSEDES' LIMIT 1");
+  const restsStmt = db.prepare("SELECT DISTINCT source FROM edges WHERE target = ? AND type IN ('DEPENDS_ON', 'ASSUMES') ORDER BY source");
+  const out = [];
+  for (const c of candidates) {
+    const status = c.review_status;
+    const hasSupersedes = !!supersededStmt.get(c.id);
+    const challenges = listChallengeEdges(db, c.id);
+    let state = null;
+    if (hasSupersedes && (status === 'superseded' || status === 'rejected')) state = 'replaced';
+    else if (hasSupersedes && status === 'needs_evidence') state = 'replacement_pending';
+    else if (challenges.some((e) => e.open)) state = 'to_change';
+    else if (challenges.length > 0 && challenges.every((e) => e.properties.resolved === 'kept')) state = 'kept';
+    else if (challenges.length > 0) state = 'to_change';
+    if (state === null) continue;
+    out.push({ id: c.id, state: state, rests_on_it: restsStmt.all(c.id).map((r) => r.source) });
+  }
+  return out;
+}
+
 module.exports = {
   findContradictions,
   findUnsupportedClaims,
@@ -734,4 +822,8 @@ module.exports = {
   findRelevantOpportunities,
   findSurfaceableTensions,
   firstCapturedLastTouchedBySection,
+  // Phase 415 plan 15: assumptions to change.
+  listChallengeEdges,
+  findAssumptionsToChange,
+  ASSUMPTION_CHANGE_STATES,
 };

@@ -34,6 +34,8 @@
   - The offer gives a first step, its source and a warning when one is available. Ask for the full recipe.
 - **A room that remembers.** Keep your notes, decisions and files together on your computer.
   - Run `/mos:ignite` to start a room or resume it in a later session.
+- **A room that tells helpers where to look.** Every room keeps two short guide files: AGENTS.md says where each kind of question is answered, and ONTOLOGY.md says what the room's words and record kinds mean.
+  - Your own notes in those files are never changed. Larry proposes the room's biases, assumptions to revisit and terms; you confirm them on a card.
 
 ## New in 2.0.0-beta.111
 
@@ -41,6 +43,7 @@
 - Larry opens a room card from your first message and offers a filing card at natural pauses; only what you tick is filed.
 - Choices come as cards. A named method runs with Theo in the same turn: its steps, their source and step 1 applied to your material.
 - Ask for a method in your own words: when Theo finds it by meaning, Larry runs a sure match at once, shows close matches as one choice card, and says plainly when a name has no match.
+- Theo now puts the methods that serve your job first, and Larry says why in plain words. The job key adds only fixed job codes, never your words.
 
 ## Install
 

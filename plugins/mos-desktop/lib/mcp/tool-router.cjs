@@ -525,6 +525,17 @@ function eurekaPortfolioView(roomDir, context) {
   }
 }
 
+// Phase 412 plan 03 (design 5.10, D-05, JOBK-20): the file-a-source step by flow, the same text as
+// commands/file-meeting.md Step 2a (tests/test-412-file-a-source.cjs F6 holds them equal). The handler makes no
+// Theo call; the host model calls the guarded brain_ask shim. Only the recipe handle and a fixed generic
+// question go in that call (Part 8).
+const FILE_A_SOURCE_STEP = 'Before filing, ask Theo how to file this source: call the guarded `brain_ask` with '
+  + '`question: "file a source"` and `method_view {name: "file-a-source", depth: "next_step"}` (the mindrian-brain shim). '
+  + 'Put no words from the source in the call. Say Theo\'s returned lines word for word. '
+  + 'A step with no method reads "practice, no method named". '
+  + 'A lesson claim from this source reads "owner tier, proposed", never confirmed. '
+  + 'If Theo cannot be read, say so in one line and continue filing.';
+
 // Router 7: meeting (3 commands)
 const MEETING_COMMANDS = [
   'file-meeting', 'pipeline', 'speakers'
@@ -758,6 +769,11 @@ function renderProvenanceLine(rec) {
   const method = rec.provenance && rec.provenance.method;
   return `\n**Provenance:** ${rec.chain_type}${method ? ' (' + method + ')' : ''}`;
 }
+
+// Phase 412 plans 02 and 09 (412-DESIGN.md r7 5.9, OR-412-7, Part 12 "words, no scores or counts"): the act
+// outputs show no confidence number. Plan 02 removed the Theo number (brain-client _blendConfidence); plan 09
+// removed the local number (local heuristic, routing table). The recommendation confidence stays model data for
+// ordering only; it never reaches the person.
 
 // Grouped orchestration sub-commands (rooms-new, scout-health, act-chain, ...)
 // fall back to their command FAMILY base file. Closed map by design: dozens of
@@ -2014,6 +2030,7 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
           ...meetingNotice.meetingReferenceNotice(roomDir),
         ];
         if (state) parts.push(`\n### Room State\n${state}`);
+        parts.push(`\n### Ask Theo how to file this source\n${FILE_A_SOURCE_STEP}`);
         if (meetingRef) {
           parts.push(`\n### Filing Protocol\n${meetingRef}`);
         } else {
@@ -2174,7 +2191,6 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
           const parts = [
             `## Framework Recommendation`,
             `\n**Chain:** ${rec.chain.join(' -> ')}`,
-            `**Confidence:** ${(rec.confidence * 100).toFixed(0)}%`,
             `**Source:** ${rec.source}`,
             `**Reasoning:** ${rec.reasoning}`,
           ];
@@ -2191,10 +2207,10 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
           try { pipelineState.initChain(roomDir, rec.chain, rec.source || 'local'); } catch (_e) {}
           const chainSteps = rec.chain.map((m, i) => `${i + 1}. **${m}**`).join('\n');
           const provenanceLine = renderProvenanceLine(rec);
-          return textResponse(`## Framework Chain\n\n**Full Sequence:**\n${chainSteps}\n\n**Confidence:** ${(rec.confidence * 100).toFixed(0)}%\n**Source:** ${rec.source}\n**Reasoning:** ${rec.reasoning}${provenanceLine}` + formatSuggestedNext('methodology', { command: rec.chain[0] }, 'Start chain with first framework'));
+          return textResponse(`## Framework Chain\n\n**Full Sequence:**\n${chainSteps}\n\n**Source:** ${rec.source}\n**Reasoning:** ${rec.reasoning}${provenanceLine}` + formatSuggestedNext('methodology', { command: rec.chain[0] }, 'Start chain with first framework'));
         }
         if (command === 'act-dry-run') {
-          return textResponse(`## Dry Run\n\n**Chain:** ${Array.isArray(rec.chain) ? rec.chain.join(' -> ') : ''}\n**Confidence:** ${(rec.confidence * 100).toFixed(0)}%\n**Source:** ${rec.source}\n**Valid:** ${validation.valid ? 'Yes' : 'No - ' + validation.reason}\n\n> Dry run. No frameworks executed.`);
+          return textResponse(`## Dry Run\n\n**Chain:** ${Array.isArray(rec.chain) ? rec.chain.join(' -> ') : ''}\n**Source:** ${rec.source}\n**Valid:** ${validation.valid ? 'Yes' : 'No - ' + validation.reason}\n\n> Dry run. No frameworks executed.`);
         }
         if (command === 'act-swarm') {
           if (!validation.valid) {
@@ -2205,7 +2221,6 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
           const parts = [
             `## Autonomous Swarm Execution`,
             `\n**Chain:** ${rec.chain.join(' -> ')}`,
-            `**Confidence:** ${(rec.confidence * 100).toFixed(0)}%`,
             `**Source:** ${rec.source}`,
             `**Reasoning:** ${rec.reasoning}`,
           ];
@@ -2392,7 +2407,7 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
     'room_bind',
     {
       title: 'Room Bind',
-      description: 'Bind this MCP session to a room (D-03: explicit room wins; cwd auto-bind when launched inside a room; a structured binding-card signal on genuine ambiguity). The room this session binds to becomes the target for every subsequent write this session makes.',
+      description: 'Bind this MCP session to a room (an explicit room wins, else the room the session was launched in; genuine ambiguity returns a binding card). Every later write this session makes goes to that room. An effective bind also refreshes the room hub files (AGENTS.md, ONTOLOGY.md, the room CLAUDE.md line) unless the room is sealed; the reply reports it in hub.',
       inputSchema: z.object({
         room: z.string().optional()
           .describe('Explicit room slug to bind this session to. Wins over cwd auto-bind when supplied.'),
@@ -2485,6 +2500,18 @@ function registerRouterTools(server, roomDir, pluginRoot, larryContext, surface)
           result.effective = false;
           result.reason = 'binding_write_failed';
           if (bindResult.reason && bindResult.reason !== 'binding_write_failed') result.binding_reason = bindResult.reason;
+        }
+        // Plan 415-08 (ruling 4, D-m1, R-M10): an effective bind backfills the room hub (AGENTS.md, ONTOLOGY.md,
+        // CLAUDE.md). A bind that is not effective writes nothing. Fail-soft: the hub never changes ok or effective.
+        if (result.effective === true && check.dir) {
+          try {
+            result.hub = require('../core/room-hub.cjs').ensureRoomHub(check.dir, { trigger: 'room_bind', slug: boundSlug });
+          } catch (eHub) {
+            result.hub = { status: 'failed', trigger: 'room_bind', ok: false, reason: 'ensure_threw: ' + String((eHub && eHub.message) || eHub).slice(0, 120) };
+          }
+          // Plan 415-10 (D-M11): an effective bind forgets this session's hub fingerprints, so the next
+          // context_assemble sends the full hub again. Fail-soft.
+          try { require('./hub-leg-state.cjs').clearHubFingerprints(effectiveSessionId); } catch (_eClear) { /* fail-soft */ }
         }
         return result;
       }

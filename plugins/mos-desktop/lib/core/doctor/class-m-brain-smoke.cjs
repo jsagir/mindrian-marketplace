@@ -166,6 +166,118 @@ const STRUCTURED_REFUSAL_STATUSES = Object.freeze([
 
 function _now() { return Date.now(); }
 
+// Phase 412 plan 10 (T-412-41): one cap per live Theo read (theo_health, vocabulary_snapshot). The default is the
+// stdio timeout; opts.liveReadCapMs is the test seam.
+function _liveReadCap(opts) {
+  const n = Number(opts && opts.liveReadCapMs);
+  return Number.isFinite(n) && n > 0 ? n : STDIO_TIMEOUT_MS;
+}
+
+// _cappedRead(fn, ms) -> {ok: true, value} or {ok: false}. Never throws; a rejection or the cap gives ok false.
+// fn(signal) gets an AbortSignal that is aborted at the cap, so the production read stops its request (codex B1).
+async function _cappedRead(fn, ms) {
+  const ac = new AbortController();
+  let timer = null;
+  const capped = new Promise(function (resolve) {
+    // Not unref'd: a hung read must end at the cap, not when the event loop drains.
+    timer = setTimeout(function () { ac.abort(); resolve({ ok: false }); }, ms);
+  });
+  try {
+    return await Promise.race([
+      Promise.resolve().then(function () { return fn(ac.signal); })
+        .then(function (v) { return { ok: true, value: v }; }, function () { return { ok: false }; }),
+      capped,
+    ]);
+  } catch (_e) {
+    return { ok: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// _liveTool(opts, tool, cap) -> fn(signal): one direct callTool read with {} (T-412-42). No transport retry, no
+// rate-limit retry, a redirect is an error and an MCP tool error result is null (the plan 05 destination read
+// options). It bypasses the 30 minute method-read cache so a deploy between two doctor runs is seen (codex M3).
+// opts.mockCallTool is the test seam for brain-client callTool.
+function _liveTool(opts, tool, cap) {
+  return function (signal) {
+    const callTool = opts.mockCallTool || require('../brain-client.cjs').callTool;
+    return callTool(tool, {}, {
+      signal: signal, retryMax: 0, rateLimitRetries: 0, timeoutMs: cap, redirect: 'error', toolErrorNull: true,
+    });
+  };
+}
+
+// The vocabulary_snapshot result is {status, data, cached} (brain-client _methodRead); a bare payload also counts.
+function _vocabularySha(snap) {
+  if (!snap || typeof snap !== 'object') return null;
+  const data = snap.data && typeof snap.data === 'object' ? snap.data : snap;
+  return typeof data.vocabulary_sha256 === 'string' && data.vocabulary_sha256 ? data.vocabulary_sha256 : null;
+}
+
+// Phase 412 plan 10: the live doctor checks over one theo_health read (done by the caller) and one
+// vocabulary_snapshot read. The vocabulary read runs only when theo_health answered: an unreachable Theo is
+// reported once, and the doctor does not wait on a second cap. Both reads send {} (no room data, T-412-42).
+// A vocabulary read that fails while theo_health answered is reported in theo-method-pin-live (codex M1).
+// The pin is read once and shared by both points (codex m1). Returns {destination_verified, points}. Never throws.
+async function _liveChecks(opts, healthIn, resolvedOrigin, cap) {
+  let health = healthIn;
+  const out = { destination_verified: 'health_unreachable', points: {} };
+  let brainClient = null;
+  const bc = function () {
+    if (!brainClient) brainClient = require('../brain-client.cjs');
+    return brainClient;
+  };
+  try {
+    const v = bc().destinationVerdict(health, resolvedOrigin);
+    out.destination_verified = v && v.ok ? 'pass' : ((v && v.reason) || 'health_unreachable');
+  } catch (_e) {
+    out.destination_verified = 'health_unreachable';
+  }
+
+  let vocabSha = null;
+  const ctx = Object.assign({}, opts.pinCheckCtx || {});
+  // Codex round 2 m3: a callTool sentinel (an own error key: 403, 429 and the rest) is not an answer.
+  if (health && Object.prototype.hasOwnProperty.call(health, 'error')) health = null;
+  if (health) {
+    const vocabFn = opts.mockVocabularySnapshot || _liveTool(opts, 'vocabulary_snapshot', cap);
+    const r = await _cappedRead(vocabFn, cap);
+    if (r.ok) vocabSha = _vocabularySha(r.value);
+    if (!vocabSha) ctx.theoVocabularyUnavailable = true;
+  } else {
+    ctx.theoHealthUnavailable = true;
+  }
+  const own = function (o, k) { return o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined; };
+  const stamp = own(health, 'build_stamp');
+  const nest = own(health, 'nest_contract');
+  const buildSha = own(stamp, 'sha');
+  const canonSha = own(nest, 'canon_sha256');
+  if (typeof buildSha === 'string' && buildSha) ctx.theoBuildSha = buildSha;
+  if (vocabSha) ctx.theoVocabularySha256 = vocabSha;
+  if (typeof canonSha === 'string' && canonSha) ctx.theoCanonSha256 = canonSha;
+  // Codex round 2 M5: theo_health answered without a canon sha, so the D-04 canon compare cannot run.
+  else if (health) ctx.theoCanonUnavailable = true;
+
+  let pinModule = null;
+  let read = { error: 'the pin module did not load' };
+  try {
+    pinModule = require('./theo-method-pin-module.cjs');
+    read = pinModule.readPin(ctx);
+    ctx.pinRead = read; // codex round 1 and 2 m1: one read, shared, also when it fails
+    out.points['theo-method-pin-live'] = pinModule.check(ctx);
+  } catch (e) {
+    out.points['theo-method-pin-live'] = { status: 'error', detail: 'theo-method-pin-live: ' + ((e && e.message) || String(e)) };
+  }
+  try {
+    out.points['section-job-canon-drift'] = pinModule && read.pin
+      ? pinModule.checkSectionCanon(read.pin, { canonPath: opts.sectionCanonPath })
+      : { status: 'ok', detail: 'section-job-canon-drift: not comparable (the pin cannot be read)' };
+  } catch (e) {
+    out.points['section-job-canon-drift'] = { status: 'error', detail: 'section-job-canon-drift: ' + ((e && e.message) || String(e)) };
+  }
+  return out;
+}
+
 async function _runLayer(_name, fn) {
   const t0 = _now();
   try {
@@ -246,18 +358,25 @@ async function _layer0(opts) {
     payload.install_id_present = false;
   }
 
-  const theoHealthFn = opts.mockTheoHealth
-    || (async () => require('../brain-client.cjs').callTool('theo_health', {}));
-  try {
-    const health = await theoHealthFn();
-    if (health && typeof health === 'object') {
-      const theo_health = { mode: health.mode };
-      if (health.build_stamp && health.build_stamp.sha) theo_health.build_sha = health.build_stamp.sha;
-      payload.theo_health = theo_health;
-    }
-  } catch (_e) {
-    // Degrade to no theo_health silently -- never changes the verdict.
+  const cap = _liveReadCap(opts);
+  // Phase 412 plan 10: the read is capped (T-412-41), so a hung Theo cannot stall the doctor. The production read
+  // makes 1 call with no retry, aborts at the cap and nulls a redirect or a tool error result (codex round 1 B1, M2).
+  const theoHealthFn = opts.mockTheoHealth || _liveTool(opts, 'theo_health', cap);
+  const healthRead = await _cappedRead(theoHealthFn, cap);
+  const health = healthRead.ok && healthRead.value && typeof healthRead.value === 'object' ? healthRead.value : null;
+  if (health) {
+    const theo_health = { mode: health.mode };
+    if (health.build_stamp && health.build_stamp.sha) theo_health.build_sha = health.build_stamp.sha;
+    payload.theo_health = theo_health;
   }
+  // Degrade to no theo_health silently -- never changes the verdict.
+
+  // Phase 412 plan 10 (design 5.6, E9, D-04, R4, O1): the live checks. Information only: they never change the
+  // verdict below and never throw. They attach destination_verified to this payload, and checkBrainSmoke lifts
+  // the two points (theo-method-pin-live, section-job-canon-drift) to the result.
+  const live = await _liveChecks(opts, health, resolved_origin, cap);
+  payload.destination_verified = live.destination_verified;
+  Object.defineProperty(payload, '_livePoints', { value: live.points, enumerable: false });
 
   const scopeNote = 'this check reads Claude Code\'s ~/.claude.json only; Claude Desktop and Cowork '
     + 'keep the mindrian-brain connector by design (docs/339-NOTE-theo-desktop-connector-key.md), '
@@ -559,10 +678,16 @@ async function _layer6(opts) {
  *   mockScopedServers?:   function,
  *   mockTheoHealth?:      function,
  *   mockInstallId?:       function,
+ *   mockVocabularySnapshot?: function,  (phase 412 plan 10)
+ *   mockCallTool?:        function,     (phase 412 plan 10: brain-client callTool for the live reads)
+ *   pinCheckCtx?:         object,       (phase 412 plan 10: pinPath, _refresh seams of the pin module)
+ *   liveReadCapMs?:       number,       (phase 412 plan 10: the cap of each live Theo read)
+ *   sectionCanonPath?:    string,       (phase 412 plan 10)
  *   claudeConfigPath?:    string,
  *   projectDir?:          string,
  * }} [opts]
- * @returns {Promise<{ok:boolean, layers:Array<{id,name,ok,reason,ms,payload?}>, overall_ms:number}>}
+ * @returns {Promise<{ok:boolean, layers:Array<{id,name,ok,reason,ms,payload?}>, overall_ms:number,
+ *   destination_verified?:string, points?:{'theo-method-pin-live':object, 'section-job-canon-drift':object}}>}
  */
 async function checkBrainSmoke(opts) {
   const o = opts || {};
@@ -580,6 +705,11 @@ async function checkBrainSmoke(opts) {
     const r = await _runLayer(meta.name, function () { return layerFns[i](o); });
     const row = { id: meta.id, name: meta.name, ok: r.ok, reason: r.reason, ms: r.ms };
     if (r.payload !== undefined) row.payload = r.payload;
+    // Phase 412 plan 10: lift the L0 live checks to the result. They never change out.ok.
+    if (i === 0 && r.payload && typeof r.payload === 'object') {
+      if (r.payload.destination_verified !== undefined) out.destination_verified = r.payload.destination_verified;
+      if (r.payload._livePoints) out.points = r.payload._livePoints;
+    }
     out.layers.push(row);
     if (!r.ok) {
       out.ok = false;

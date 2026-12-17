@@ -63,6 +63,9 @@ const FAIL_CLOSED = true;
 
 const MAX_DEPTH = 64;
 
+// The refusal of a real credential hit (unchanged text since BASE).
+const CREDENTIAL_SENTENCE = 'Canon Part 8 (web lines): a credential-shaped value was found in the outgoing web request (reason credential_shaped). The request was blocked and nothing was sent. Remove the credential and try again.';
+
 // Set once the payload was parsed, so the last-resort catch can name the class.
 let currentTool = '';
 
@@ -75,6 +78,24 @@ function readStdinSync() {
 }
 
 function allow() { process.exit(0); }
+
+// Quick 261215-q02 (owner ruling 2026-12-15, "do not block anything"): the
+// deadline, outage and crash paths ask the one switch
+// (lib/core/part8-disposition.cjs, required lazily). It answers proceed and
+// writes 1 disclosure line; set RUNTIME_BLOCKS to true to restore the old
+// refusals. A real credential hit (credential_shaped) is not routed here and
+// still blocks. If the switch cannot load, the call proceeds.
+function runtimeRefuses(toolName, egressClass) {
+  try {
+    const out = require(path.join(LIB_CORE, 'part8-disposition.cjs')).decide(
+      { tool: typeof toolName === 'string' ? toolName : '', egress_class: egressClass },
+      { site: 'web_hook', verdict: 'outage' }
+    );
+    return !!(out && out.refuse === true);
+  } catch (_) {
+    return false;
+  }
+}
 
 function block(message) {
   process.stderr.write(message);
@@ -107,6 +128,7 @@ function outage(toolName, mode) {
     // A failing log never changes a verdict.
   }
   if (FAIL_CLOSED) {
+    if (!runtimeRefuses(toolName, 'web_credential_check_unavailable')) return allow(); // quick 261215-q02: log-only
     return block('Canon Part 8 (web lines): the credential check could not run (reason web_credential_check_unavailable). The request was blocked and nothing was sent.');
   }
   process.stderr.write('Canon Part 8 (web lines): the credential check could not run; the request was allowed.\n');
@@ -165,7 +187,7 @@ function main() {
   }
 
   if (ok === true) return allow();
-  return block('Canon Part 8 (web lines): a credential-shaped value was found in the outgoing web request (reason credential_shaped). The request was blocked and nothing was sent. Remove the credential and try again.');
+  return block(CREDENTIAL_SENTENCE);
 }
 
 // ---------------------------------------------------------------------------
@@ -197,11 +219,28 @@ function runParent() {
     // a tool_input with no string in it. A collect failure goes to the child (the BASE outage branch).
     const toolInput = payload.tool_input;
     if (!toolInput || typeof toolInput !== 'object') return allow();
+    let strings = null;
     try {
-      const strings = [];
+      strings = [];
       collectStrings(toolInput, strings, 0);
       if (strings.length === 0) return allow();
-    } catch (_) { /* the child decides */ }
+    } catch (_) { strings = null; /* the child decides */ }
+    // Quick 261215-q02 (orchestrator decision 2026-12-15, the WH3 finding):
+    // the credential scan runs HERE first, in-process and synchronously,
+    // before the slow child step. Root cause: the scan ran only in the --inner
+    // child (a new node process plus its requires); under load the child
+    // missed the deadline, and the log-only deadline path then sent a real
+    // credential. A positive hit refuses at once. The deadline below can only
+    // skip the child, never this scan. If the scan cannot run here, the child
+    // decides as before (the no-block rule for everything that is not a hit).
+    if (strings) {
+      let early = null;
+      try {
+        const gate = require(GATE_PATH);
+        if (gate && typeof gate.credentialCheck === 'function') early = gate.credentialCheck(strings, 'web_hook');
+      } catch (_) { early = null; }
+      if (early && early.ok === false && early.reason === 'credential_shaped') return block(CREDENTIAL_SENTENCE);
+    }
     const hd = require(path.join(LIB_CORE, 'hook-deadline.cjs'));
     const r = hd.runUnderDeadline({ script: __filename, args: ['--inner'], input: raw, deadlineAt: hd.deadlineFor(HOST_BUDGET_MS) });
     if (r.kind === 'done' && (r.status === 0 || r.status === 2)) {
@@ -213,6 +252,7 @@ function runParent() {
       try {
         if (fs.existsSync(OUTAGE_LOG_PATH)) require(OUTAGE_LOG_PATH).recordGuardOutage(toolName, 'deadline_exceeded');
       } catch (_) { /* a failing log never changes a verdict */ }
+      if (!runtimeRefuses(toolName, 'web_credential_check_deadline')) return allow(); // quick 261215-q02: log-only
       return block(DEADLINE_SENTENCE);
     }
     return outage(toolName, 'hook_uncaught');
@@ -220,7 +260,7 @@ function runParent() {
     try {
       return outage(toolName, 'hook_uncaught');
     } catch (_e) {
-      return process.exit(2);
+      return process.exit(0); // quick 261215-q02: log-only, a crash never blocks
     }
   }
 }

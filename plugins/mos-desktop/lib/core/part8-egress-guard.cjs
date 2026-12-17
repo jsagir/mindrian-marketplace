@@ -627,20 +627,13 @@ function _proveKnownToolShape(payload, toolName) {
   }
 
   if (toolName.indexOf('recommend_chain') !== -1) {
-    // BOTH required, ZERO optional: recommendChain() (lib/core/brain-
-    // client.cjs) always sends both problem_type and max_steps, and an empty
-    // optional list is what makes this fail-closed on any extra key.
-    if (!_hasExactKeys(payload, ['problem_type', 'max_steps'], [])) return null;
-    if (typeof payload.problem_type !== 'string'
-        || !RECOMMEND_CHAIN_PROBLEM_TYPES.has(payload.problem_type)) return null;
-    if (!Number.isInteger(payload.max_steps)
-        || payload.max_steps < 1 || payload.max_steps > 6) return null;
-    // _normalizeBrainProblemType passes any well-shaped UNMAPPED token
-    // through unchanged, so an off-enum value (say 'Trinity') falls out of
-    // this arm to the terminal catch-all as ambiguous, which PROCEEDS with a
-    // disclosure rather than blocking: this change strictly NARROWS what is
-    // ambiguous and never widens what may carry content.
-    return { class: 'known_tool_shape', reason: 'recommend_chain problem_type enum' };
+    // Phase 412 (design 5.1): required problem_type and max_steps, one
+    // optional key, shape. The proof lives in _proveJobBearingRead so this arm
+    // and _proveKnownToolShapeWithReason share one rule. On the three
+    // job-bearing base names, _classifyUnscoped blocks a failed proof with
+    // class schema_invalid and its fixed code before this arm runs.
+    const chain = _proveJobBearingRead(payload, 'recommend_chain');
+    return chain.ok ? { class: chain.class, reason: chain.reason } : null;
   }
 
   // 361-02 (D-10, D-14): the three Theo calls research mode makes. STRICTER
@@ -703,20 +696,13 @@ function _proveKnownToolShape(payload, toolName) {
   // another arm's name (find_connections, taxonomy_ladder, recommend_chain, framework_step,
   // framework_techniques, case_story), so the indexOf ordering above cannot shadow them.
   if (toolName.indexOf('find_frameworks_for_problem_type') !== -1) {
-    if (!_hasExactKeys(payload, ['problem_type'], [])) return null;
-    if (typeof payload.problem_type !== 'string'
-        || !RECOMMEND_CHAIN_PROBLEM_TYPES.has(payload.problem_type)) return null;
-    return { class: 'known_tool_shape', reason: 'find_frameworks_for_problem_type problem_type enum' };
+    const frameworks = _proveJobBearingRead(payload, 'find_frameworks_for_problem_type');
+    return frameworks.ok ? { class: frameworks.class, reason: frameworks.reason } : null;
   }
 
   if (toolName.indexOf('commands_for_problem_type') !== -1) {
-    if (!_hasExactKeys(payload, ['problem_type'], ['limit'])) return null;
-    if (typeof payload.problem_type !== 'string'
-        || !RECOMMEND_CHAIN_PROBLEM_TYPES.has(payload.problem_type)) return null;
-    if (Object.prototype.hasOwnProperty.call(payload, 'limit')) {
-      if (!Number.isInteger(payload.limit) || payload.limit < 1 || payload.limit > 100) return null;
-    }
-    return { class: 'known_tool_shape', reason: 'commands_for_problem_type problem_type enum' };
+    const commands = _proveJobBearingRead(payload, 'commands_for_problem_type');
+    return commands.ok ? { class: commands.class, reason: commands.reason } : null;
   }
 
   if (toolName.indexOf('framework_neighborhood') !== -1) {
@@ -739,6 +725,262 @@ function _proveKnownToolShape(payload, toolName) {
   }
 
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 412 (design 5.1 and 6, JOBK-35, JOBK-05): exact schemas on the three
+// job-bearing reads. A payload outside its row gets ONE fixed code, checked in
+// this order: extra_key, problem_type, max_steps, limit, shape. The code is a
+// constant; no key name and no value of the payload enters it (a key name can
+// carry user text).
+// - recommend_chain: problem_type, max_steps (integer 1 to 6), optional shape.
+//   A shape is proven only when validateShapePacket(shape).ok is true (through
+//   the lazy _loadShapePacket) and shape.problem_type equals problem_type.
+// - commands_for_problem_type: problem_type, optional limit (integer 1 to 100).
+// - find_frameworks_for_problem_type: problem_type only.
+// The nest key (wire only) is plan 412-04 (step 1e); here it is an extra key.
+// ---------------------------------------------------------------------------
+const JOB_BEARING_READS = Object.freeze({
+  recommend_chain: Object.freeze({ keys: Object.freeze(['problem_type', 'max_steps', 'shape']) }),
+  commands_for_problem_type: Object.freeze({ keys: Object.freeze(['problem_type', 'limit']) }),
+  find_frameworks_for_problem_type: Object.freeze({ keys: Object.freeze(['problem_type']) }),
+});
+
+function _isJobBearingRead(toolName) {
+  return Object.prototype.hasOwnProperty.call(JOB_BEARING_READS, _typedToolBase(toolName));
+}
+
+function _proveJobBearingRead(payload, name) {
+  const row = JOB_BEARING_READS[name];
+  // A non-object has no problem_type (Codex M1). An array is checked by its
+  // own keys below, so a non-empty array is an extra key.
+  if (payload === null || typeof payload !== 'object') return { ok: false, code: 'problem_type' };
+  const has = function (k) { return Object.prototype.hasOwnProperty.call(payload, k); };
+  const ownKeys = Object.getOwnPropertyNames(payload).filter(function (k) { return !(Array.isArray(payload) && k === 'length'); });
+  for (let i = 0; i < ownKeys.length; i++) {
+    if (row.keys.indexOf(ownKeys[i]) === -1) return { ok: false, code: 'extra_key' };
+  }
+  // Required keys are own keys (Codex B1): an inherited value is not on the wire.
+  if (!has('problem_type') || typeof payload.problem_type !== 'string' || !RECOMMEND_CHAIN_PROBLEM_TYPES.has(payload.problem_type)) {
+    return { ok: false, code: 'problem_type' };
+  }
+  if (name === 'recommend_chain') {
+    if (!has('max_steps') || !Number.isInteger(payload.max_steps) || payload.max_steps < 1 || payload.max_steps > 6) {
+      return { ok: false, code: 'max_steps' };
+    }
+  }
+  if (name === 'commands_for_problem_type' && has('limit')) {
+    if (!Number.isInteger(payload.limit) || payload.limit < 1 || payload.limit > 100) {
+      return { ok: false, code: 'limit' };
+    }
+  }
+  if (name === 'recommend_chain' && has('shape')) {
+    const shape = payload.shape;
+    if (shape === null || typeof shape !== 'object' || Array.isArray(shape)) return { ok: false, code: 'shape' };
+    const mod = _loadShapePacket();
+    let valid = false;
+    try {
+      valid = mod !== null && mod.validateShapePacket(shape).ok === true;
+    } catch (_e) {
+      valid = false;
+    }
+    if (!valid || shape.problem_type !== payload.problem_type) return { ok: false, code: 'shape' };
+    return { ok: true, class: 'known_tool_shape', reason: 'recommend_chain problem_type enum with shape packet' };
+  }
+  return { ok: true, class: 'known_tool_shape', reason: name + ' problem_type enum' };
+}
+
+// _proveKnownToolShapeWithReason(payload, toolName) -> {ok: true, class, reason} | {ok: false, code}.
+// On a job-bearing base name it gives the fixed code above. Every other tool
+// keeps today's arm logic (_proveKnownToolShape, whose arm order test-361 leg 5
+// pins), and a declined arm answers code 'schema'. _proveKnownToolShape keeps
+// its signature ({class, reason} or null) and shares _proveJobBearingRead, so
+// the two provers cannot disagree on the three reads.
+function _proveKnownToolShapeWithReason(payload, toolName) {
+  if (typeof toolName !== 'string') return { ok: false, code: 'schema' };
+  if (_isJobBearingRead(toolName)) return _proveJobBearingRead(payload, _typedToolBase(toolName));
+  if (payload === null || typeof payload !== 'object') return { ok: false, code: 'schema' };
+  const r = _proveKnownToolShape(payload, toolName);
+  return r ? { ok: true, class: r.class, reason: r.reason } : { ok: false, code: 'schema' };
+}
+
+function _schemaInvalidBlock(code, reason) {
+  return {
+    verdict: 'block',
+    class: 'schema_invalid',
+    code: code,
+    token_class: null,
+    reason: typeof reason === 'string' ? reason : 'job-bearing read: payload outside its exact schema (' + code + ')',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 412 plan 04 (design 5.1 "Step R", "Step 0d", "Step 1e"; rule 3): the
+// reserved keys nest, need_text, job and packet_version are decided first,
+// before every existing allow (operational, auth, empty payload, packet,
+// generic). Step R can only block or mark; it never allows. Every block has a
+// constant reason and at most one fixed code; no verdict carries a value from
+// the payload.
+// ---------------------------------------------------------------------------
+const NEST_KEYS = Object.freeze(['section_kind', 'job_id', 'request_id']);
+// Lowercase UUID v4 (design 4.1; Theo nest-scope.ts).
+const NEST_REQUEST_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+// The ranked reads that take a nest block, by tool base name on every scope.
+const NEST_RANKED_READS = Object.freeze(['recommend_chain', 'commands_for_problem_type']);
+// The job-bearing reads and the words-leg tools: an own job or packet_version
+// key blocks here. Other tools keep their existing packet rule.
+const PACKET_KEY_REFUSED_TOOLS = Object.freeze([
+  'recommend_chain', 'commands_for_problem_type', 'find_frameworks_for_problem_type',
+  'brain_ask', 'find_bottlenecks', 'find_whitespace', 'persona_card',
+]);
+
+function _hasOwn(o, k) {
+  return o !== null && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
+}
+
+// A plain data object: not null, not an array, the plain prototype (or none),
+// and every own property a data property (no getter).
+function _isPlainDataObject(o) {
+  if (o === null || typeof o !== 'object' || Array.isArray(o)) return false;
+  const proto = Object.getPrototypeOf(o);
+  if (proto !== Object.prototype && proto !== null) return false;
+  const keys = Reflect.ownKeys(o);
+  for (let i = 0; i < keys.length; i++) {
+    const d = Object.getOwnPropertyDescriptor(o, keys[i]);
+    if (!d || !Object.prototype.hasOwnProperty.call(d, 'value')) return false;
+  }
+  return true;
+}
+
+function _reservedBlock(cls, reason, code) {
+  const out = { verdict: 'block', class: cls };
+  if (code !== undefined) out.code = code;
+  out.token_class = null;
+  out.reason = reason;
+  return out;
+}
+
+// _proveNestBlock(nest) -> {ok: true} | {ok: false, code}. The proof order:
+// not a plain object -> not_object; a key outside the three -> extra_key; a
+// missing key -> that key's name; the three keys out of order -> extra_key;
+// job_id not a pinned user job -> job_id; section_kind not the D-01 section of
+// that job -> section_kind; request_id not a lowercase UUID v4 -> request_id.
+// It reads the raw block (before step 0 normalization), so a fullwidth or
+// zero-width variant of a pinned id fails. An empty pin fails closed.
+function _proveNestBlock(nest) {
+  if (!_isPlainDataObject(nest)) return { ok: false, code: 'not_object' };
+  const keys = Reflect.ownKeys(nest);
+  for (let i = 0; i < keys.length; i++) {
+    if (typeof keys[i] !== 'string' || NEST_KEYS.indexOf(keys[i]) === -1) return { ok: false, code: 'extra_key' };
+  }
+  for (let i = 0; i < NEST_KEYS.length; i++) {
+    if (!_hasOwn(nest, NEST_KEYS[i])) return { ok: false, code: NEST_KEYS[i] };
+  }
+  for (let i = 0; i < NEST_KEYS.length; i++) {
+    if (keys[i] !== NEST_KEYS[i]) return { ok: false, code: 'extra_key' };
+  }
+  const enums = _loadMethodPinEnums();
+  if (typeof nest.job_id !== 'string' || !enums.user_job_ids.has(nest.job_id)) return { ok: false, code: 'job_id' };
+  const want = enums.section_for_job.get(nest.job_id);
+  if (typeof nest.section_kind !== 'string' || typeof want !== 'string' || nest.section_kind !== want) {
+    return { ok: false, code: 'section_kind' };
+  }
+  if (typeof nest.request_id !== 'string' || !NEST_REQUEST_ID_RE.test(nest.request_id)) return { ok: false, code: 'request_id' };
+  return { ok: true };
+}
+
+// The nest block in the snapshot equals the block callTool minted for this
+// dispatch: the same three keys, in order, with the same values.
+function _nestEqualsMinted(nest, minted) {
+  if (!_isPlainDataObject(minted)) return false;
+  const keys = Reflect.ownKeys(minted);
+  if (keys.length !== NEST_KEYS.length) return false;
+  for (let i = 0; i < NEST_KEYS.length; i++) {
+    if (keys[i] !== NEST_KEYS[i]) return false;
+    if (minted[NEST_KEYS[i]] !== nest[NEST_KEYS[i]]) return false;
+  }
+  return true;
+}
+
+// A copy of a payload without one own key. Every other own string key is kept
+// as an own, enumerable key (an own __proto__ key too, as in step 0).
+function _withoutKey(obj, key) {
+  const out = {};
+  Object.getOwnPropertyNames(obj).forEach(function (k) {
+    if (k === key) return;
+    if (Array.isArray(obj) && k === 'length') return;
+    Object.defineProperty(out, k, { value: obj[k], enumerable: true, writable: true, configurable: true });
+  });
+  return out;
+}
+
+// Step 1e (design 5.1), called from step R: the nest rules, on the wire only.
+// One outcome per check, in this order. Returns a block, or null when the
+// block passes (the caller marks the payload nest pending; the nest allow
+// comes only after the step 1 default-deny scan of the whole payload).
+function _stepNestBlock(raw, toolName, opts) {
+  if (opts.wire !== true) {
+    return _reservedBlock('nest_not_on_wire', 'nest: a nest block goes only on the plugin wire');
+  }
+  if (NEST_RANKED_READS.indexOf(_typedToolBase(toolName)) === -1) {
+    return _reservedBlock('nest_not_accepted', 'nest: this tool takes no nest block');
+  }
+  if (!activation('job_key_channel')) {
+    return _reservedBlock('job_key_inactive', 'nest: the job key channel is not active');
+  }
+  if (_hasOwn(raw, 'shape')) {
+    return _reservedBlock('nest_with_shape', 'nest: a nest block never goes with a shape');
+  }
+  const proof = _proveNestBlock(raw.nest);
+  if (!proof.ok) {
+    return _reservedBlock('nest_invalid', 'nest: the nest block fails its closed proof (' + proof.code + ')', proof.code);
+  }
+  if (!_nestEqualsMinted(raw.nest, opts.mintedNest)) {
+    return _reservedBlock('nest_not_minted', 'nest: the nest block is not the block minted for this dispatch');
+  }
+  const rest = _proveKnownToolShapeWithReason(_withoutKey(raw, 'nest'), toolName);
+  if (!rest.ok) return _schemaInvalidBlock(rest.code);
+  return null;
+}
+
+// Step 0d (design 5.1), called from step R: need_text on the hook path. A
+// block, or null when the mark is earned (the caller removes the key).
+function _stepNeedText(raw, toolName, opts) {
+  if (!activation('words_leg')) {
+    return _reservedBlock('need_text_inactive', 'need_text: the words leg is not active');
+  }
+  if (!_isShimBrainAsk(toolName) || opts.wire === true || raw.need_text !== true) {
+    return _reservedBlock('need_text_refused', 'need_text: only the plugin shim brain_ask takes need_text, and only as true');
+  }
+  return null;
+}
+
+// Step R (design 5.1): the reserved keys, decided first. Returns
+// {block} or {raw, nestPending, needText}. raw is the payload as received
+// (a copy without need_text when 0d marked it); it is never normalized.
+function _stepReserved(payload, toolName, opts) {
+  let raw = payload;
+  let nestPending = false;
+  let needText = false;
+  if (_hasOwn(raw, 'nest')) {
+    const b = _stepNestBlock(raw, toolName, opts);
+    if (b) return { block: b };
+    nestPending = true;
+  }
+  if (_hasOwn(raw, 'need_text')) {
+    const b = _stepNeedText(raw, toolName, opts);
+    if (b) return { block: b };
+    raw = _withoutKey(raw, 'need_text');
+    needText = true;
+  }
+  if (PACKET_KEY_REFUSED_TOOLS.indexOf(_typedToolBase(toolName)) !== -1 && (_hasOwn(raw, 'job') || _hasOwn(raw, 'packet_version'))) {
+    return { block: _schemaInvalidBlock('extra_key', 'reserved key on a job-bearing read or a words-leg tool (extra_key)') };
+  }
+  // Phase 412 plan 07 (design 5.1 step R words bullet): a question or mission
+  // key on find_bottlenecks, find_whitespace or persona_card is need text,
+  // marked or not. Step 1f decides it.
+  if (_isRoutedNeedText(raw, toolName)) needText = true;
+  return { raw: raw, nestPending: nestPending, needText: needText };
 }
 
 // ---------------------------------------------------------------------------
@@ -822,6 +1064,9 @@ function _isKnownFrameworkHandle(v) {
 // credential shape list to the Canon scan, which then covers every route.
 // ---------------------------------------------------------------------------
 const TYPED_READ_TOOLS = Object.freeze({
+  // Phase 412 (D-02): the pin refresh reads nest_contract with {}. The row
+  // documents the read; {} already allows at step 1b.
+  nest_contract: Object.freeze({ kind: 'handle', required: Object.freeze([]), optional: Object.freeze([]), fields: Object.freeze({}) }),
   normalize_framework_name: Object.freeze({ kind: 'handle', required: ['raw'], optional: [], fields: Object.freeze({ raw: 'handle' }) }),
   discover_structure: Object.freeze({ kind: 'handle', required: ['framework_name'], optional: [], fields: Object.freeze({ framework_name: 'handle' }) }),
   orchestration_readiness: Object.freeze({ kind: 'handle', required: ['framework_name'], optional: [], fields: Object.freeze({ framework_name: 'handle' }) }),
@@ -946,18 +1191,60 @@ function _stringSet(list) {
   return out;
 }
 
+// Phase 412 (design 5.1, D-01): the pinned nest sections in Theo's order, from
+// nest_contract.section_job_canon.sections. A malformed field gives an empty
+// list, so every nest proof fails closed.
+function _pinNestSections(doc) {
+  const nc = doc.nest_contract;
+  if (nc === null || typeof nc !== 'object' || Array.isArray(nc)) return [];
+  const canon = nc.section_job_canon;
+  if (canon === null || typeof canon !== 'object' || Array.isArray(canon)) return [];
+  if (!Array.isArray(canon.sections)) return [];
+  return canon.sections.filter(function (s) {
+    return s !== null && typeof s === 'object' && typeof s.section_kind === 'string' && s.section_kind.length > 0
+      && typeof s.job_id === 'string' && s.job_id.length > 0;
+  });
+}
+
+// D-01: section_kind comes from job_id alone. For each pinned user job, the
+// section_kind of the first pinned section (Theo's order) whose job_id is the
+// job, else 'strategy'. An empty section list gives an empty map (fail closed).
+function _sectionForJob(userJobIds, sections) {
+  const out = new Map();
+  if (sections.length === 0) return out;
+  userJobIds.forEach(function (job) {
+    let kind = 'strategy';
+    for (let i = 0; i < sections.length; i++) {
+      if (sections[i].job_id === job) { kind = sections[i].section_kind; break; }
+    }
+    out.set(job, kind);
+  });
+  return out;
+}
+
 function _loadMethodPinEnums() {
   if (_methodPinEnums !== undefined) return _methodPinEnums;
-  let enums = { recipe_ids: new Set(), recipe_rows: new Map(), user_job_ids: new Set(), bias_ids: new Set() };
+  let enums = {
+    recipe_ids: new Set(), recipe_rows: new Map(), user_job_ids: new Set(), bias_ids: new Set(),
+    section_kinds: new Set(), section_for_job: Object.freeze(new Map()), persona_hats: new Set(), persona_archetypes: new Set(),
+  };
   try {
     const doc = JSON.parse(fs.readFileSync(METHOD_PIN_PATH, 'utf8'));
     if (doc !== null && typeof doc === 'object' && !Array.isArray(doc)) {
       const recipes = Array.isArray(doc.recipes) ? doc.recipes : [];
+      const userJobIds = _stringSet(doc.user_job_ids);
+      const sections = _pinNestSections(doc);
+      const persona = (doc.persona_enums !== null && typeof doc.persona_enums === 'object' && !Array.isArray(doc.persona_enums))
+        ? doc.persona_enums : {};
       enums = {
         recipe_ids: _stringSet(recipes.map(function (r) { return r && typeof r === 'object' ? r.recipe_id : null; })),
         recipe_rows: new Map(recipes.filter((r) => r && typeof r.recipe_id === 'string').map((r) => [r.recipe_id, r])),
-        user_job_ids: _stringSet(doc.user_job_ids),
+        user_job_ids: userJobIds,
         bias_ids: _stringSet(doc.bias_ids),
+        section_kinds: _stringSet(sections.map(function (s) { return s.section_kind; })),
+        section_for_job: Object.freeze(_sectionForJob(userJobIds, sections)),
+        persona_hats: _stringSet(persona.hats),
+        persona_archetypes: _stringSet(persona.archetypes),
       };
     }
   } catch (_e) {
@@ -967,11 +1254,84 @@ function _loadMethodPinEnums() {
   return _methodPinEnums;
 }
 
+// Phase 412 (design 5.1): the one pin reader for the nest and persona proofs.
+// callTool and the pin checks read the closed lists here, never a second copy.
+// It returns copies (Codex M2): a caller that changes a returned Set or Map
+// cannot widen the lists the guard proves against.
+function pinnedNestEnums() {
+  const e = _loadMethodPinEnums();
+  return {
+    user_job_ids: new Set(e.user_job_ids),
+    section_kinds: new Set(e.section_kinds),
+    section_for_job: new Map(e.section_for_job),
+    persona_hats: new Set(e.persona_hats),
+    persona_archetypes: new Set(e.persona_archetypes),
+  };
+}
+
 // Test seam: point the pin reader at another file (or back to the default with
 // no argument) and forget the cached enums.
 function _resetMethodPinForTest(pinPath) {
   METHOD_PIN_PATH = typeof pinPath === 'string' ? pinPath : path.join(__dirname, '..', '..', 'data', 'theo-method-pin.json');
   _methodPinEnums = undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 412 (design 5.1 and rule 6): the activation reader, the one owner of
+// data/part8-activations.json. Two committed bits, job_key_channel (Appendix D
+// entry 45) and words_leg (entry 48), both shipped false. A bit becomes true
+// only through a commit to this file in a plugin release.
+// - The file is read once with fs.readFileSync and JSON.parse, never require
+//   (the hook module count stays flat), and cached.
+// - An unreadable or malformed file, or a wrong schema, gives false for both
+//   bits. A bit is true only when its value is exactly true.
+// - MINDRIAN_PART8_FORCE_OFF (comma list) forces the named bits false. No
+//   environment variable can set a bit true.
+// No other module reads the file (JOBK-28); senders call activation().
+// ---------------------------------------------------------------------------
+const ACTIVATIONS_SCHEMA = 'mos.part8-activations/3';
+const ACTIVATION_BITS = Object.freeze(['job_key_channel', 'words_leg']);
+const DEFAULT_ACTIVATIONS_PATH = path.join(__dirname, '..', '..', 'data', 'part8-activations.json');
+let ACTIVATIONS_PATH = DEFAULT_ACTIVATIONS_PATH;
+let _activations; // undefined = not read yet
+
+function _loadActivations() {
+  if (_activations !== undefined) return _activations;
+  const bits = { job_key_channel: false, words_leg: false };
+  try {
+    const doc = JSON.parse(fs.readFileSync(ACTIVATIONS_PATH, 'utf8'));
+    // The document is accepted only whole (Codex M3): exactly schema and the
+    // two bits, each a boolean. Anything else leaves both bits false.
+    if (doc !== null && typeof doc === 'object' && !Array.isArray(doc) && doc.schema === ACTIVATIONS_SCHEMA
+        && Object.keys(doc).length === 3
+        && typeof doc.job_key_channel === 'boolean' && typeof doc.words_leg === 'boolean') {
+      bits.job_key_channel = doc.job_key_channel === true;
+      bits.words_leg = doc.words_leg === true;
+    }
+  } catch (_e) {
+    // keep both bits false
+  }
+  _activations = Object.freeze(bits);
+  return _activations;
+}
+
+function _forcedOff(name) {
+  const raw = process.env.MINDRIAN_PART8_FORCE_OFF;
+  if (typeof raw !== 'string' || raw.length === 0) return false;
+  return raw.split(',').map(function (s) { return s.trim(); }).indexOf(name) !== -1;
+}
+
+function activation(name) {
+  if (ACTIVATION_BITS.indexOf(name) === -1) return false;
+  if (_loadActivations()[name] !== true) return false;
+  return !_forcedOff(name);
+}
+
+// Test seam: point the reader at another file (or back to the default when the
+// argument is not a string) and forget the cached bits.
+function _resetActivationsForTest(activationsPath) {
+  ACTIVATIONS_PATH = typeof activationsPath === 'string' ? activationsPath : DEFAULT_ACTIVATIONS_PATH;
+  _activations = undefined;
 }
 
 const BRAIN_ASK_OP_NAMES = Object.freeze(['list_frameworks', 'framework_edges', 'framework_chain_slice']);
@@ -1017,7 +1377,8 @@ function _typedToolBase(toolName) {
 // _typedToolBase applies: mcp__theo__room_bind -> room_bind;
 // mcp__claude_ai_Theo-Claude__canon_search -> canon_search.
 // ---------------------------------------------------------------------------
-const TOOL_CLASS_TABLE_PATH = path.join(__dirname, '..', '..', 'data', 'theo-tool-classes.json');
+const DEFAULT_TOOL_CLASS_TABLE_PATH = path.join(__dirname, '..', '..', 'data', 'theo-tool-classes.json');
+let TOOL_CLASS_TABLE_PATH = DEFAULT_TOOL_CLASS_TABLE_PATH;
 const TOOL_CLASSES = Object.freeze(['content', 'operational', 'auth']);
 const CONTENT_STRING_CAP = 256;
 // The content tools that already have an exact-key typed arm above
@@ -1056,6 +1417,15 @@ function _loadToolClassTable() {
     _toolClassTable = null;
   }
   return _toolClassTable;
+}
+
+// Test seam (plan 412-04): point the class table reader at another file (or
+// back to the default when the argument is not a string) and forget the cache.
+// The auth class has no member in the shipped table, so a test needs a copy
+// with one auth name to reach the auth allow.
+function _resetToolClassTableForTest(tablePath) {
+  TOOL_CLASS_TABLE_PATH = typeof tablePath === 'string' ? tablePath : DEFAULT_TOOL_CLASS_TABLE_PATH;
+  _toolClassTable = undefined;
 }
 
 /**
@@ -1655,7 +2025,18 @@ function _normalizePayloadLeaves(value, depth) {
     return value.map(function (v) { return _normalizePayloadLeaves(v, d + 1); });
   }
   const out = {};
-  Object.keys(value).forEach(function (k) { out[k] = _normalizePayloadLeaves(value[k], d + 1); });
+  Object.keys(value).forEach(function (k) {
+    const leaf = _normalizePayloadLeaves(value[k], d + 1);
+    // Phase 412 (Codex B1): an own key named __proto__ (JSON.parse makes one)
+    // stays an own, enumerable key. A plain assignment would set the prototype
+    // instead, so the key and its content would hide from every rule below
+    // while JSON.stringify still puts it on the wire.
+    if (k === '__proto__') {
+      Object.defineProperty(out, k, { value: leaf, enumerable: true, writable: true, configurable: true });
+    } else {
+      out[k] = leaf;
+    }
+  });
   return out;
 }
 
@@ -2479,6 +2860,230 @@ function _shapedFreeformEntry(payload, toolName) {
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// Phase 412 plan 07 (design 5.1 "Step 1f" and "needTextVerdict"; OR-412-3,
+// D-08, JOBK-22, JOBK-23, JOBK-39): the words leg. A need sentence goes to
+// Theo only on the four rows below, and only when the words_leg bit is true.
+// While the bit is false every need gets the verdict need_text_inactive.
+// Owner rulings 2026-12-15 ("do not block anything"): these are verdicts,
+// not refusals. The hook (block()) and callTool (_part8Disposition) pass
+// every verdict to decide() in lib/core/part8-disposition.cjs, which sends
+// the call and writes 1 disclosure line unless RUNTIME_BLOCKS is true. This
+// block adds no exit, no sentinel return and no throw.
+// ---------------------------------------------------------------------------
+// Theo C/persona-card.ts:82 (PERSONA_TEXT_MAX).
+const PERSONA_TEXT_CAP = 200;
+// The rows: the text keys in order, the cap of each text key, and the closed
+// keys in order. A closed key is {kind: 'int', min, max} or {kind: 'enum',
+// set: name of the pinned set}; required true means the key must be present.
+const WORDS_LEG_TOOLS = Object.freeze({
+  brain_ask: Object.freeze({ text: Object.freeze(['question']), cap: SHAPED_QUESTION_CAP, closed: Object.freeze({}) }),
+  find_bottlenecks: Object.freeze({
+    text: Object.freeze(['question']), cap: SHAPED_QUESTION_CAP,
+    closed: Object.freeze({ limit: Object.freeze({ kind: 'int', min: 1, max: 50, required: false }) }),
+  }),
+  find_whitespace: Object.freeze({
+    text: Object.freeze(['question']), cap: SHAPED_QUESTION_CAP,
+    closed: Object.freeze({ limit: Object.freeze({ kind: 'int', min: 1, max: 50, required: false }) }),
+  }),
+  persona_card: Object.freeze({
+    text: Object.freeze(['question', 'mission']), cap: PERSONA_TEXT_CAP,
+    closed: Object.freeze({
+      hat: Object.freeze({ kind: 'enum', set: 'persona_hats', required: true }),
+      archetype: Object.freeze({ kind: 'enum', set: 'persona_archetypes', required: false }),
+    }),
+  }),
+});
+// Step R routes these three tools to step 1f when a text key is present,
+// marked or not (the Theo tools now use question and mission, T5).
+const WORDS_LEG_ROUTED_TOOLS = Object.freeze(['find_bottlenecks', 'find_whitespace', 'persona_card']);
+const WORDS_LEG_ROUTED_KEYS = Object.freeze(['question', 'mission']);
+
+// A letter that is not in the Latin script (D-08: an English question).
+const NON_LATIN_LETTER_RE = /(?=\p{L})\P{Script=Latin}/u;
+
+function _needBlock(cls, reason, tokenClass) {
+  return { verdict: 'block', class: cls, token_class: tokenClass === undefined ? null : tokenClass, reason: reason };
+}
+
+/**
+ * needTextVerdict(text, {toolName, cap, roomDir, roomStatus, lexicon}) ->
+ *   {verdict: 'allow', class: 'need_text', ...} | a block
+ *
+ * One need sentence, 12 checks in this fixed order; the first hit wins:
+ *   1 words_leg false -> need_text_inactive
+ *   2 not a non-empty string -> need_text_empty
+ *   3 a letter outside the Latin script -> need_text_script
+ *   4 longer than opts.cap -> need_text_over_cap
+ *   5 _safeAudit(text) false (the string-level scanner) -> content_set
+ *   6 a credential-shaped opaque token -> content_set
+ *   7 PRIVATE_WORD or PRIVATE_CONFIDENTIAL -> need_text_confidential
+ *   8 an unknown proper name -> need_text_name
+ *   9 opts.roomStatus not 'bound' -> room_check_unavailable
+ *  10 a room-lexicon hit -> room_content with its token_class
+ *  11 a quoted span or a body by shape -> sprouts_required (pasted_text or body_shape)
+ *  12 theoVerdict(text): allow -> allow need_text; a sprouts_required block
+ *     with token_class edge_rule or private_marker -> allow need_text (the one
+ *     relaxation, grammar only: checks 3, 7 and 8 already took the script,
+ *     protected-word and name causes; never for a text that needs a script
+ *     row, Codex B2); any other block is returned.
+ * Checks 3 to 11 read the text as received and its normalized view (NFKC,
+ * format characters stripped), so a variant cannot reach check 12 (Codex B1).
+ * The object scanner (scanForContent) is never used here: it takes an object
+ * and reads the throw on a bare string as a hit. Every reason is a constant;
+ * no text is echoed. A verdict, not a refusal (owner rulings 2026-12-15).
+ */
+function needTextVerdict(text, opts) {
+  const o = (opts !== null && typeof opts === 'object') ? opts : {};
+  if (!activation('words_leg')) return _needBlock('need_text_inactive', 'need text: the words leg is not active');
+  if (typeof text !== 'string' || text.length === 0) return _needBlock('need_text_empty', 'need text: no need sentence');
+  // Codex round 1 B1: checks 3 to 11 run on the text as received and on its
+  // normalized view (NFKC, format characters stripped), the view theoVerdict
+  // reads at check 12. A zero-width or fullwidth variant of a protected word,
+  // a name or a room word is caught here, before the grammar relaxation.
+  let norm = text;
+  try { norm = _normalizeForGuard(text); } catch (_e) { norm = text; }
+  const views = norm === text ? [text] : [text, norm];
+  const anyView = function (fn) {
+    for (let i = 0; i < views.length; i++) if (fn(views[i])) return true;
+    return false;
+  };
+  if (anyView(function (t) { return NON_LATIN_LETTER_RE.test(t); })) return _needBlock('need_text_script', 'need text: a letter outside the Latin script');
+  const cap = Number.isInteger(o.cap) && o.cap > 0 ? o.cap : SHAPED_QUESTION_CAP;
+  if (anyView(function (t) { return t.length > cap; })) {
+    const over = _needBlock('need_text_over_cap', 'need text: longer than the cap');
+    over.cap = cap;
+    return over;
+  }
+  if (anyView(function (t) { return !_safeAudit(t); })) return _needBlock('content_set', 'need text: the sentence matches a private-content pattern');
+  if (anyView(_hasOpaqueSecretToken)) return _needBlock('content_set', 'need text: the sentence carries a credential-shaped token');
+  if (anyView(function (t) { return PRIVATE_WORD.test(t) || PRIVATE_CONFIDENTIAL.test(t); })) {
+    return _needBlock('need_text_confidential', 'need text: the sentence carries a protected word');
+  }
+  if (anyView(function (t) { return _hasUnknownProperName(t, false); })) return _needBlock('need_text_name', 'need text: the sentence carries a proper name');
+  if (o.roomStatus !== 'bound') return _roomCheckUnavailableBlock();
+  // 10. The bound room's lexicon: the prebuilt lexicon, else the room folder.
+  // A bound status without a readable room fails closed.
+  let lex = o.lexicon || null;
+  if (!lex) {
+    if (!_roomLexicon || typeof o.roomDir !== 'string' || o.roomDir.length === 0) return _roomCheckUnavailableBlock();
+    try { lex = _roomLexicon.loadRoomLexicon(o.roomDir); } catch (_e) { lex = null; }
+  }
+  if (!lex || lex.ok === false || !_roomLexicon) return _roomCheckUnavailableBlock();
+  for (let i = 0; i < views.length; i++) {
+    const hit = _roomLexicon.matchLexicon(views[i], lex);
+    if (hit) {
+      const tokenClass = TOKEN_CLASSES.indexOf(hit.token_class) !== -1 ? hit.token_class : 'room_term';
+      return _needBlock('room_content', 'need text: the sentence names something the bound room recorded', tokenClass);
+    }
+  }
+  // 11. Pasted text or a body by shape. The shape module missing fails closed.
+  for (let i = 0; i < views.length; i++) {
+    let shape = null;
+    try { shape = _sproutShape ? _sproutShape.classifyShape(views[i]) : null; } catch (_e) { shape = null; }
+    if (!shape) return _sproutsRequired('body_shape');
+    if (shape.quoted === true) return _sproutsRequired('pasted_text');
+    if (shape.kind === 'body') return _sproutsRequired('body_shape');
+  }
+  // 12. The free-form rules, with the room already resolved.
+  const tv = theoVerdict(text, { toolName: o.toolName || '', roomDir: o.roomDir === undefined ? null : o.roomDir, lexicon: lex });
+  const allow = { verdict: 'allow', class: 'need_text', token_class: null, reason: 'need text: decided by needTextVerdict' };
+  if (tv && tv.verdict === 'allow') return allow;
+  // The one relaxation, grammar only. Codex round 2 B2: the script-proof rows
+  // (a Latin letter outside ASCII) raise the same two token classes for a
+  // protected word or a name, which checks 7 and 8 read only in English. So
+  // a text that needs a script row keeps its block (D-08: an English need).
+  const scriptRow = anyView(_scriptNeeds);
+  if (!scriptRow && tv && tv.verdict === 'block' && tv.class === _sproutsRequiredClass() &&
+      (tv.token_class === 'edge_rule' || tv.token_class === 'private_marker')) {
+    return allow;
+  }
+  if (tv && tv.verdict === 'block') {
+    const out = _needBlock(tv.class, typeof tv.reason === 'string' ? tv.reason : 'need text: blocked', tv.token_class === undefined ? null : tv.token_class);
+    return out;
+  }
+  return _needBlock('unknown', 'need text: no verdict');
+}
+
+// Step R (design 5.1 words bullet): find_bottlenecks, find_whitespace or
+// persona_card with an own question or mission key is need text, marked or
+// not, on every scope prefix.
+function _isRoutedNeedText(raw, toolName) {
+  if (WORDS_LEG_ROUTED_TOOLS.indexOf(_typedToolBase(toolName)) === -1) return false;
+  for (let i = 0; i < WORDS_LEG_ROUTED_KEYS.length; i++) {
+    if (_hasOwn(raw, WORDS_LEG_ROUTED_KEYS[i])) return true;
+  }
+  return false;
+}
+
+// Step 1f (design 5.1): the one decision point for need text. Checks in this
+// order, each with one outcome: (1) the bit; (2) the tool row; (3) a shape
+// key; (4) a key outside the row; (5) the closed keys; (6) needTextVerdict on
+// each text key present, in row order. Returns a block, or null when the
+// payload passes (the caller allows need_text only after the step 1 scan).
+// It decides on the raw payload. It returns verdicts only.
+function _stepWordsLeg(raw, toolName, opts) {
+  if (!activation('words_leg')) return _needBlock('need_text_inactive', 'need text: the words leg is not active');
+  const row = WORDS_LEG_TOOLS[_typedToolBase(toolName)];
+  if (!row || !Object.prototype.hasOwnProperty.call(WORDS_LEG_TOOLS, _typedToolBase(toolName))) {
+    return _needBlock('need_text_refused', 'need text: this tool takes no need sentence');
+  }
+  if (_hasOwn(raw, 'shape')) return _needBlock('need_text_with_shape', 'need text: a need sentence never goes with a shape');
+  if (!_isPlainDataObject(raw)) return _schemaInvalidBlock('extra_key', 'need text: payload outside its row (extra_key)');
+  const closedKeys = Object.keys(row.closed);
+  const keys = Reflect.ownKeys(raw);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (typeof k !== 'string' || (row.text.indexOf(k) === -1 && closedKeys.indexOf(k) === -1)) {
+      return _schemaInvalidBlock('extra_key', 'need text: payload outside its row (extra_key)');
+    }
+  }
+  let enums = null;
+  for (let i = 0; i < closedKeys.length; i++) {
+    const k = closedKeys[i];
+    const spec = row.closed[k];
+    if (!_hasOwn(raw, k)) {
+      if (spec.required) return _schemaInvalidBlock(k, 'need text: payload outside its row (' + k + ')');
+      continue;
+    }
+    const val = raw[k];
+    let ok = false;
+    if (spec.kind === 'int') {
+      ok = Number.isInteger(val) && val >= spec.min && val <= spec.max;
+    } else if (spec.kind === 'enum') {
+      if (!enums) enums = _loadMethodPinEnums();
+      const set = enums && enums[spec.set];
+      ok = typeof val === 'string' && set instanceof Set && set.has(val);
+    }
+    if (!ok) return _schemaInvalidBlock(k, 'need text: payload outside its row (' + k + ')');
+  }
+  let anyText = false;
+  for (let i = 0; i < row.text.length; i++) {
+    if (_hasOwn(raw, row.text[i])) anyText = true;
+  }
+  if (!anyText) return _schemaInvalidBlock('question', 'need text: payload outside its row (question)');
+  for (let i = 0; i < row.text.length; i++) {
+    const k = row.text[i];
+    if (!_hasOwn(raw, k)) continue;
+    const v = needTextVerdict(raw[k], {
+      toolName: toolName, cap: row.cap, roomDir: opts.roomDir, roomStatus: opts.roomStatus, lexicon: opts.lexicon,
+    });
+    if (v.verdict !== 'allow') return v;
+  }
+  return null;
+}
+
+// A copy of a payload with the text keys of its row set to '' for the step 1
+// scan: needTextVerdict already scanned each text key with the string-level
+// scanner; the scan still runs on every other key.
+function _blankTextKeys(payload, row) {
+  const out = Object.assign({}, payload);
+  row.text.forEach(function (k) {
+    if (Object.prototype.hasOwnProperty.call(out, k)) out[k] = '';
+  });
+  return out;
+}
+
 /**
  * classify(payload, { toolName }) -> { verdict, class, reason }
  *
@@ -2539,14 +3144,70 @@ function classify(payload, opts) {
   // Plan 392-11 (P5): the verdict carries the caller's lexicon scope when the
   // caller resolved the room by session (lexiconScope 'session' or
   // 'machine_global'); without the option the verdict is byte-identical.
-  return _stampLexiconScope(_classifyUnscoped(payload, opts), opts);
+  // Phase 412 plan 04 (step 0d): when step R marks the payload need text, the
+  // verdict carries need_text true (plan 07's step 1f reads the mark).
+  const mark = {};
+  const verdict = _classifyUnscoped(payload, opts, mark);
+  const marked = (mark.needText === true && verdict && typeof verdict === 'object')
+    ? _markedVerdict(verdict) : verdict;
+  return _stampLexiconScope(marked, opts);
 }
 
-function _classifyUnscoped(payload, opts) {
+// Plan 412-04 (Codex M1): a verdict marked need text keeps only closed fields.
+// A key path (leaf_path) or a shape field name (field) can be a key the caller
+// chose, so neither goes on a marked verdict.
+const MARKED_VERDICT_FIELDS = Object.freeze([
+  'verdict', 'class', 'code', 'token_class', 'reason', 'cap', 'over_budget', 'shape_validated',
+  'members', 'matched_kind', 'matched_count', 'matched_token_count',
+]);
+function _markedVerdict(verdict) {
+  const out = {};
+  MARKED_VERDICT_FIELDS.forEach(function (k) {
+    if (Object.prototype.hasOwnProperty.call(verdict, k)) out[k] = verdict[k];
+  });
+  out.need_text = true;
+  return out;
+}
+
+function _classifyUnscoped(payload, opts, mark) {
   const toolName = opts.toolName || '';
+  const reservedMark = (mark !== null && typeof mark === 'object') ? mark : {};
 
   if (payload === null || typeof payload !== 'object') {
+    // Phase 412 (Codex M1): a job-bearing read never declines to ambiguous.
+    if (_isJobBearingRead(toolName)) return _schemaInvalidBlock('problem_type');
     return { verdict: 'ambiguous', class: 'unknown', reason: 'non-object payload' };
+  }
+
+  // R. Phase 412 plan 04 (design 5.1 "Step R", rule 3, JOBK-41): the reserved
+  // keys nest, need_text, job and packet_version are decided here, before every
+  // existing allow (0a operational and auth, 1b empty payload, 2b packet, 3d
+  // generic). Step R only blocks or marks. A nest block that passes step 1e is
+  // nest pending: no later arm can allow it; only the nest allow right after
+  // the step 1 scan can. need_text that passes step 0d is removed and marks
+  // the verdict. raw is the payload as received, never normalized: step R,
+  // step 1e and the exact-schema rule decide on it.
+  const reserved = _stepReserved(payload, toolName, opts);
+  if (reserved.block) return reserved.block;
+  const raw = reserved.raw;
+  const nestPending = reserved.nestPending === true;
+  if (reserved.needText === true) reservedMark.needText = true;
+  payload = raw;
+
+  // 1f. Phase 412 plan 07 (design 5.1 "Step 1f"): need text (step 0d, the
+  // step R route for the three non-ask tools, or opts.needText, which only
+  // callTool sets) is decided here, right after step R, so the words_leg bit
+  // check comes before every other rule (OR-412-3: a contentful need still
+  // gets need_text_inactive while the leg is off). Step 1f returns a block
+  // or passes; its allow comes only after the step 1 scan below. A payload
+  // decided by step 1f never reaches step 1d, theoVerdict on the payload or
+  // the generic arm. Verdicts only (owner rulings 2026-12-15): the hook and
+  // callTool send and log every block through decide().
+  const needText = reserved.needText === true || opts.needText === true;
+  const wordsRow = needText ? WORDS_LEG_TOOLS[_typedToolBase(toolName)] : null;
+  if (needText) {
+    const wordsBlock = _stepWordsLeg(raw, toolName, opts);
+    if (wordsBlock) return wordsBlock;
   }
 
   // 0a. Plan 392-06 (F6 bypass 5): the declared tool class. An operational
@@ -2556,10 +3217,12 @@ function _classifyUnscoped(payload, opts) {
   // likewise. Every other name (content, unknown, brain_*) continues below
   // and is scanned. brain_write is content and stays blocked at step 1c.
   const toolClass = _theoToolClass(toolName);
-  if (toolClass === 'operational') {
+  // Plan 412-04 (Codex M2): a nest pending payload is never allowed here,
+  // whatever the class table says; only the nest allow after step 1 can.
+  if (toolClass === 'operational' && !nestPending && !needText) {
     return { verdict: 'allow', class: 'operational_tool', token_class: null, reason: 'operational Theo tool: room content by design, not scanned (data/theo-tool-classes.json)' };
   }
-  if (toolClass === 'auth') {
+  if (toolClass === 'auth' && !nestPending && !needText) {
     return { verdict: 'allow', class: 'auth_tool', token_class: null, reason: 'auth tool: no methodology payload, not scanned (data/theo-tool-classes.json)' };
   }
 
@@ -2579,6 +3242,7 @@ function _classifyUnscoped(payload, opts) {
   // zero-width-joined key, address or room word is judged in its plain form.
   const methodStep = _typedToolBase(toolName) === 'theo_method_step';
   const typedPayload = methodStep ? payload : null;
+  // _normalizePayloadLeaves returns a copy and never changes raw.
   payload = _normalizePayloadLeaves(payload);
 
   // 0c. Phase 409 P5 (design Section 18, branch Y): brain_ask method_view. The
@@ -2600,12 +3264,55 @@ function _classifyUnscoped(payload, opts) {
   // (not a Cypher template), the string itself is scanned inside theoVerdict
   // (ALWAYS patterns for every shape, PROSE patterns for an edge or a body).
   // Every OTHER field of the payload still gets the full default-deny list here.
-  const shapedEntry = _shapedFreeformEntry(payload, toolName);
-  const scan = shapedEntry
-    ? scanForContent(Object.assign({}, payload, { [shapedEntry.key]: '' }))
-    : scanForContent(payload);
+  // Plan 412-07: a need payload that passed step 1f is scanned with its text
+  // keys blanked (needTextVerdict scanned each one with the string-level
+  // scanner); every other key gets the full default-deny list.
+  const shapedEntry = wordsRow ? null : _shapedFreeformEntry(payload, toolName);
+  const scan = wordsRow
+    ? scanForContent(_blankTextKeys(payload, wordsRow))
+    : (shapedEntry
+      ? scanForContent(Object.assign({}, payload, { [shapedEntry.key]: '' }))
+      : scanForContent(payload));
   if (scan.hit) {
     return { verdict: 'block', class: 'content_set', reason: 'forbidden pattern hit: ' + scan.matched_pattern };
+  }
+  // 1f (allow). Plan 412-07: the need payload passed every step 1f check and
+  // the step 1 scan. No later arm decides it.
+  if (wordsRow) {
+    return { verdict: 'allow', class: 'need_text', token_class: null, reason: 'need text: decided by step 1f' };
+  }
+
+  // 1a2. Phase 412 (design 5.1, rule 3, JOBK-35): the exact schema of the
+  // three job-bearing reads (recommend_chain, commands_for_problem_type,
+  // find_frameworks_for_problem_type), by base name, so the bare name, the
+  // theo server, the shim prefixes and the claude.ai connector prefix all map.
+  // After step 1 (the default-deny scan stays first on every call) and before
+  // step 1b, so {} on these reads blocks code problem_type. A payload outside
+  // its row BLOCKS with class schema_invalid and one fixed code; it is never
+  // declined to ambiguous. A proven payload continues to today's flow, where
+  // the known-shape arm (step 3b) allows it with today's reason.
+  // The proof runs on the raw payload (plan 04: captured before step 0, so
+  // normalization cannot launder a fullwidth or zero-width value) and on the
+  // normalized payload; either failure blocks with its code. A nest pending
+  // payload is proved without its nest key (step 1e proved the block).
+  if (_isJobBearingRead(toolName)) {
+    const given = _proveKnownToolShapeWithReason(nestPending ? _withoutKey(raw, 'nest') : raw, toolName);
+    if (!given.ok) return _schemaInvalidBlock(given.code);
+    const proof = _proveKnownToolShapeWithReason(nestPending ? _withoutKey(payload, 'nest') : payload, toolName);
+    if (!proof.ok) return _schemaInvalidBlock(proof.code);
+  }
+  // 1e (allow). Phase 412 plan 04 (design 5.1 step 1e check 8): a nest block
+  // that passed every step 1e check in step R allows here, after the step 1
+  // default-deny scan ran on the whole payload (nest included) and after the
+  // exact schema. No other arm can allow a payload that holds a nest key.
+  if (nestPending) {
+    return { verdict: 'allow', class: 'known_tool_shape', token_class: null, reason: 'nest: closed handles' };
+  }
+  // nest_contract takes no arguments (D-02 row). Any own key blocks with the
+  // fixed code extra_key, so the new row never turns a scanned payload into an
+  // ambiguous one.
+  if (_typedToolBase(toolName) === 'nest_contract' && !Array.isArray(payload) && Object.keys(payload).length > 0) {
+    return _schemaInvalidBlock('extra_key', 'nest_contract takes no arguments (extra_key)');
   }
 
   // 1b. Phase 245-03 (R5 / F-4): provably contentless payload. Placed AFTER the
@@ -2826,6 +3533,20 @@ const _TRIP_CLASS_CODES = Object.freeze({
   write_blocked: 'write_blocked', shape_invalid: 'shape_invalid', empty_payload: 'empty_payload',
   freeform_unproven: 'unproven_free_text', freeform_unmatched: 'unproven_free_text',
   unproven_packet: 'unproven_free_text', unknown: 'unproven_free_text',
+  // Phase 412 plan 04: the reserved-key blocks of step R name the field the
+  // boundary does not accept here.
+  nest_not_on_wire: 'unexpected_key', nest_not_accepted: 'unexpected_key', job_key_inactive: 'unexpected_key',
+  nest_with_shape: 'unexpected_key', nest_not_minted: 'unexpected_key',
+  need_text_inactive: 'unexpected_key', need_text_refused: 'unexpected_key',
+  // Phase 412 plan 07: the step 1f and needTextVerdict codes. The script,
+  // protected-word and name codes keep the default (a private detail).
+  need_text_with_shape: 'unexpected_key', need_text_empty: 'empty_payload', need_text_over_cap: 'question_too_long',
+});
+// Phase 412: a schema_invalid block names the category of its fixed code.
+const _SCHEMA_INVALID_TRIP = Object.freeze({
+  extra_key: 'unexpected_key', problem_type: 'param_out_of_range', max_steps: 'param_out_of_range',
+  limit: 'param_out_of_range', shape: 'shape_invalid',
+  hat: 'param_out_of_range', archetype: 'param_out_of_range', question: 'unexpected_key',
 });
 function _tripHas(code) { return typeof code === 'string' && Object.prototype.hasOwnProperty.call(TRIP_CATEGORIES, code); }
 
@@ -2844,6 +3565,8 @@ function trippedBy(verdict) {
   }
   if (!code && _tripHas(v.matched_kind)) code = v.matched_kind;
   if (!code && v.over_budget) code = 'over_budget';
+  if (!code && v.class === 'schema_invalid') code = _SCHEMA_INVALID_TRIP[v.code] || 'unexpected_key';
+  if (!code && v.class === 'nest_invalid') code = (v.code === 'extra_key' || v.code === 'not_object') ? 'unexpected_key' : 'param_out_of_range';
   if (!code && typeof v.class === 'string' && Object.prototype.hasOwnProperty.call(_TRIP_CLASS_CODES, v.class)) code = _TRIP_CLASS_CODES[v.class];
   if (!code) code = 'private_detail';
   return { code: code, label: TRIP_CATEGORIES[code] };
@@ -2875,14 +3598,22 @@ module.exports = {
   CANONICAL_PHRASES: CANONICAL_PHRASES,
   _isProvablyEmptyPayload: _isProvablyEmptyPayload,
   _proveKnownToolShape: _proveKnownToolShape,
+  _proveKnownToolShapeWithReason: _proveKnownToolShapeWithReason,
   _proveTypedReadShape: _proveTypedReadShape,
   TYPED_READ_TOOLS: TYPED_READ_TOOLS,
   _resetMethodPinForTest: _resetMethodPinForTest,
+  pinnedNestEnums: pinnedNestEnums,
+  activation: activation,
+  _resetActivationsForTest: _resetActivationsForTest,
+  _resetToolClassTableForTest: _resetToolClassTableForTest,
+  _proveNestBlock: _proveNestBlock,
   _theoToolClass: _theoToolClass,
   _genericContentVerdict: _genericContentVerdict,
   _shapedArmVerdict: _shapedArmVerdict,
   SHAPED_ARM_TOOLS: SHAPED_ARM_TOOLS,
   SHAPED_QUESTION_CAP: SHAPED_QUESTION_CAP,
+  needTextVerdict: needTextVerdict,
+  WORDS_LEG_TOOLS: WORDS_LEG_TOOLS,
   TOOL_CLASSES: TOOL_CLASSES,
   CONTENT_STRING_CAP: CONTENT_STRING_CAP,
   _proveNavigatorRelease: _proveNavigatorRelease,
