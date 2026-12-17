@@ -233,6 +233,12 @@ async function main() {
       if (process.stdin.isTTY !== true) {
         const ev = JSON.parse(fs.readFileSync(0, 'utf8') || '{}');
         const { SAFE_SESSION_RE } = require('../lib/statusline/next-move-cache.cjs');
+        // Phase 416 lane L1 (design 3.2): the contributors read the room of THIS session, so they need its id.
+        if (ev && typeof ev.session_id === 'string' && SAFE_SESSION_RE.test(ev.session_id)) {
+          process.env.MINDRIAN_HOOK_SESSION_ID = ev.session_id;
+          // The session-start hook does this too. Hooks may run at the same time, so do not wait for it.
+          require('./sessionstart-attach-room.cjs').attachSessionRoom({ sessionId: ev.session_id, source: ev.source, cwd: ev.cwd });
+        }
         if (ev && ev.source === 'compact' && typeof ev.session_id === 'string' && SAFE_SESSION_RE.test(ev.session_id)) {
           const dir = path.join(process.env.HOME || process.env.USERPROFILE || os.homedir(), '.mindrian', 'userprompt-turns');
           fs.mkdirSync(dir, { recursive: true });

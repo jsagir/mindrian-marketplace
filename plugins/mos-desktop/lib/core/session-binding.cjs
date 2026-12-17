@@ -173,12 +173,121 @@ function isRoomInWriteScope(room, binding, ancestorChain) {
 // an in-process test, a CLI script) still resolves null, so no_session_id and
 // every caller that depends on it are unchanged. The key is LOCAL only (Canon
 // Part 8/9): it names a binding file under .rooms/sessions and nothing else.
+//
+// Phase 416 (H-4): the env id is the id the host had when it started this server. /clear and an in-process
+// /resume give the conversation a new id and leave this env as it was, so the env id is followed to the id the
+// last SessionStart hook recorded (linkSessionStart below).
 function resolveEffectiveSessionId(explicitSessionId, extra) {
   return explicitSessionId
     || (extra && extra.sessionId)
-    || process.env.CLAUDE_CODE_SESSION_ID
+    || followSessionId(process.env.CLAUDE_CODE_SESSION_ID)
     || _stdioProcessSessionKey
     || null;
+}
+
+// The session links live beside the binding files, in .rooms/session-links/, one record per host process:
+//   pid-<host pid>.json  {ids, current}   ids: every session id this window has had; current: the id it has now
+// Only the window itself owns its record. A link keyed by session id alone would also catch another window that
+// resumes an old talk, and send its writes to the wrong room (416 code review F1).
+const LINK_IDS_MAX = 50;
+const LINK_STALE_MS = 7 * 24 * 60 * 60 * 1000;
+
+function linksDir(home) {
+  return path.join(home, '.rooms', 'session-links');
+}
+
+function isLinkId(id) {
+  return isSafeSlug(id) && !/[\\/]/.test(id);
+}
+
+function readLink(home, name) {
+  try {
+    const v = JSON.parse(fs.readFileSync(path.join(linksDir(home), name + '.json'), 'utf8'));
+    return v && typeof v === 'object' ? v : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+function writeLink(home, name, value) {
+  const dir = linksDir(home);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, name + '.' + process.pid + '.tmp');
+  fs.writeFileSync(tmp, JSON.stringify(value) + '\n');
+  fs.renameSync(tmp, path.join(dir, name + '.json'));
+}
+
+// Drop the records of windows that are gone: the process is not alive and the file is older than 7 days (the age
+// guards a rooms home that two machines share). Never throws.
+function pruneLinks(home) {
+  try {
+    const dir = linksDir(home);
+    for (const f of fs.readdirSync(dir)) {
+      const m = /^pid-([0-9]+)\.json$/.exec(f);
+      if (!m) continue;
+      try {
+        if (Date.now() - fs.statSync(path.join(dir, f)).mtimeMs < LINK_STALE_MS) continue;
+        try { process.kill(Number(m[1]), 0); continue; } catch (e) { if (!e || e.code !== 'ESRCH') continue; }
+        fs.unlinkSync(path.join(dir, f));
+      } catch (_e) { /* next file */ }
+    }
+  } catch (_e) { /* no folder yet */ }
+}
+
+// followSessionId -- the id this window has now, for a process that only knows an earlier one. The window is
+// CLAUDE_PID (a shell tool) or the parent process (the chat server). The record counts only when it lists `id`, so
+// the record of another window, or of a dead process whose pid was used again, is never followed. Else: `id`.
+function followSessionId(id, opts) {
+  if (typeof id !== 'string' || !isLinkId(id)) return id || null;
+  const given = opts && opts.hostPid;
+  const pids = given ? [given] : [process.env.CLAUDE_PID, process.ppid];
+  const home = resolveHome(opts);
+  for (const pid of pids) {
+    if (!/^[0-9]+$/.test(String(pid || ''))) continue;
+    const rec = readLink(home, 'pid-' + pid);
+    if (rec && Array.isArray(rec.ids) && rec.ids.indexOf(id) !== -1 && isLinkId(rec.current)) return rec.current;
+  }
+  return id;
+}
+
+// linkSessionStart -- called by the SessionStart hooks (startup, resume, clear, compact) with the hook's own session
+// id, its source and the host process id (CLAUDE_PID, the same for every session id of one window). A startup
+// starts a new record. A later start in the same process makes the new id the current one. On /clear the room goes
+// along: the person cleared the talk, not the room. A resumed talk keeps its own room. Safe to call twice for one
+// start. Never throws. Returns { linked, carried }.
+function linkSessionStart(opts) {
+  const out = { linked: false, carried: false };
+  try {
+    const o = opts || {};
+    const id = o.sessionId;
+    const pid = String(o.hostPid || '');
+    if (typeof id !== 'string' || !isLinkId(id) || !/^[0-9]+$/.test(pid)) return out;
+    const home = resolveHome(o);
+    const pidName = 'pid-' + pid;
+    const prior = o.source === 'startup' ? null : readLink(home, pidName);
+    if (!prior || !Array.isArray(prior.ids) || !isLinkId(prior.current)) {
+      if (o.source === 'startup') pruneLinks(home);
+      writeLink(home, pidName, { ids: [id], current: id });
+      return out;
+    }
+    if (prior.current === id) return out;
+    if (o.source === 'clear') {
+      const before = readSessionBinding(prior.current, { home: home });
+      if (before.primary && !readSessionBinding(id, { home: home }).primary) {
+        const w = writeSessionBinding(id, before, { home: home });
+        out.carried = !!(w && w.ok === true);
+      }
+    }
+    const ids = prior.ids.filter((x) => typeof x === 'string' && x !== id).concat([id]);
+    writeLink(home, pidName, {
+      ids: ids.length > LINK_IDS_MAX ? [ids[0]].concat(ids.slice(1 - LINK_IDS_MAX)) : ids,
+      current: id,
+    });
+    out.linked = true;
+    return out;
+  } catch (_e) {
+    return out;
+  }
 }
 
 // The ONE process-scoped stdio session key. Module state (not an env var) on
@@ -356,4 +465,4 @@ function unbindSessionRoom(sessionId, slug, opts) {
 
 // Phase 360 (N-2): exported so lib/core/room-bind-picker-policy.cjs has one
 // definition of the sentinel to compose, never a re-typed literal of its own.
-module.exports = { readSessionBinding, readSessionBindingGeneration, writeSessionBinding, addSessionRoom, unbindSessionRoom, isSafeSlug, isRoomInWriteScope, resolveEffectiveSessionId, registerStdioProcessSession, getStdioProcessSessionKey, NO_ROOM_SLUG };
+module.exports = { readSessionBinding, readSessionBindingGeneration, writeSessionBinding, addSessionRoom, unbindSessionRoom, isSafeSlug, isRoomInWriteScope, resolveEffectiveSessionId, registerStdioProcessSession, getStdioProcessSessionKey, followSessionId, linkSessionStart, NO_ROOM_SLUG };
