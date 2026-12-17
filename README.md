@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="https://mindrian-os.com/logo_dark.svg" alt="MindrianOS" width="200" />
+  <img src="https://raw.githubusercontent.com/jsagir/mindrian-os-plugin/main/assets/theo-mos-wordmark.gif" alt="Theo's changing face beside the m:os wordmark" width="260" />
 
   # MindrianOS
 
@@ -10,7 +10,7 @@
   Powered by PwS (Problems worth Solving), an innovation methodology built and tested through 20 years of teaching practice.
   Engineered by Jonathan Sagir.
 
-  [![Version](https://img.shields.io/badge/version-2.0.0--beta.99-1E3A6E)](https://github.com/jsagir/mindrian-os-plugin/blob/main/CHANGELOG.md)
+  [![Version](https://img.shields.io/badge/version-2.0.0--beta.115-1E3A6E)](https://github.com/jsagir/mindrian-os-plugin/blob/main/CHANGELOG.md)
   [![License](https://img.shields.io/badge/license-BSL_1.1-C8A43C)](https://github.com/jsagir/mindrian-os-plugin/blob/main/LICENSE)
   [![Surfaces](https://img.shields.io/badge/Claude_Code_+_Claude_Desktop-2D6B4A)](https://github.com/jsagir/mindrian-os-plugin)
 
@@ -147,13 +147,9 @@ Open Customize, then Plugins, add the marketplace `jsagir/mindrian-marketplace`,
 - The plugin runs its tools with Node.js 22.18.0 or newer on your computer.
 - Hooks and the status line exist only in Claude Code in a terminal.
 
-### Shell
+### Step by step
 
-```bash
-curl -sL https://raw.githubusercontent.com/jsagir/mindrian-os-plugin/main/install.sh | bash
-```
-
-Built for people who have never opened a terminal. The full guide is on [the install page](https://mindrian-os.com/docs/install).
+The full guide, with a check after each step, is on [the install page](https://mindrian-os.com/docs/install).
 
 ### Keep it current
 
