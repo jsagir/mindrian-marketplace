@@ -1,6 +1,8 @@
 # Get MindrianOS
 
-You want MindrianOS (Larry, a thinking partner for Problems worth Solving, and a Data Room on your own computer) and you do not want to work out the install yourself. This plugin carries one skill that does the install for you, or walks you through it one step at a time when it cannot run commands, and helps when a step fails.
+When you want MindrianOS and do not want to work out the install yourself, this plugin does it for you.
+
+MindrianOS gives you Larry, a thinking partner for Problems worth Solving (PwS), and a Data Room on your own computer. This plugin carries one skill. Think of it as a friend who sits next to you at the keyboard: it runs the install when it can, walks you through it one step at a time when it cannot run commands, and helps when a step fails.
 
 ## Install
 
