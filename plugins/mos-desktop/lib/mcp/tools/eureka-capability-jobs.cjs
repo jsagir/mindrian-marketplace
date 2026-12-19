@@ -5,6 +5,8 @@
 // and cooperative cancel event are process-local.
 
 const crypto = require('node:crypto');
+const path = require('node:path');
+const roomSeal = require('../../core/room-seal.cjs');
 const { z } = require('zod');
 const { Client } = require('@modelcontextprotocol/client');
 const { StdioClientTransport } = require('@modelcontextprotocol/client/stdio');
@@ -13,7 +15,7 @@ const { registerEurekaTool, response, signalFromExtra, engineRootOrRefusal, engi
 const { resolveEngine, describeEngineState } = require('../../core/eureka/eureka-engine-resolver.cjs');
 const { clientOptions, resolveCapability, decodeResponse, ALLOWED_MCP_ROUTES, requestTooLarge, getCatalog, getContract } = require('./eureka-capability-run.cjs');
 const { resolveEffectiveSessionId } = require('../../core/session-binding.cjs');
-const { resolveMcpSessionRoom, describeRoomBinding } = require('../session-room.cjs');
+const { resolveMcpSessionRoom, describeRoomBinding, classifyMcpWriteRoom } = require('../session-room.cjs');
 const gateLedger = require('../gate-ledger.cjs');
 const { mintApprovalGate } = require('../approval-gate.cjs');
 const pairScreen = require('../eureka-pair-screen.cjs');
@@ -78,10 +80,14 @@ function configuredRoot(env) {
 // Phase 374 plan 06 (E8): a retained job belongs to the MCP session and the room that started it. The record
 // holds only the sha256 of the session key (never the raw session id) and the bound room id. The identity is
 // built the way eureka-graph-projection builds its room binding. It never throws: an error gives null fields.
+function hashSession(sessionId) {
+  return crypto.createHash('sha256').update(gateLedger.ledgerSessionKey(sessionId), 'utf8').digest('hex');
+}
+
 function callerIdentity(extra, ctx) {
   try {
     const sessionId = resolveEffectiveSessionId(undefined, extra);
-    const sessionKeyHash = crypto.createHash('sha256').update(String(gateLedger.ledgerSessionKey(sessionId)), 'utf8').digest('hex');
+    const sessionKeyHash = hashSession(sessionId);
     let roomId = null;
     try {
       const resolution = resolveMcpSessionRoom({ sessionId, ctx, noFloor: true });
@@ -91,6 +97,28 @@ function callerIdentity(extra, ctx) {
   } catch (_error) {
     return { sessionKeyHash: null, roomId: null };
   }
+}
+
+// Only a projection requires a verified room. Other capabilities keep their roomless contract.
+function projectionOwner(deps, extra) {
+  try {
+    const sessionId = resolveEffectiveSessionId(undefined, extra);
+    if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.startsWith(gateLedger.NO_SESSION_PREFIX)) return null;
+    if (typeof deps.callerIdentity === 'function') {
+      const who = identityOf(deps, extra);
+      return who.roomId && who.sessionKeyHash ? { ...who, sessionId } : null;
+    }
+    const room = resolveMcpSessionRoom({ sessionId, ctx: deps.ctx, noFloor: true });
+    const binding = describeRoomBinding(room);
+    if (!room.dir || !(binding.bound || binding.operator_pinned) || !binding.room_id || binding.identity?.state !== 'ready') return null;
+    if (roomSeal.isRoomSealed(room.dir, room.slug) || roomSeal.isRoomArchived(room.dir, room.slug)) return { sealed: true };
+    return { sessionId, sessionKeyHash: hashSession(sessionId), roomId: binding.room_id, dir: path.resolve(room.dir) };
+  } catch (_error) { return null; }
+}
+
+function ownerRefusal() {
+  return { ok: false, executed: false, status: 'refused', reason: 'approval_owner_mismatch',
+    message: 'The original session and room could not be verified. Nothing was started. Return to the session and room where the plan was reviewed.' };
 }
 
 function identityOf(deps, extra) {
@@ -173,6 +201,14 @@ async function startCapability(args, extra, deps = {}) {
   return launchJob({ args, owner, signal: signalFromExtra(extra) }, deps);
 }
 
+// A lost reply can follow a committed start. Keep the receipt references for reconciliation.
+function unknownPairStart(args) {
+  return { ok: false, executed: null, status: 'start_unknown', reason: 'start_unknown',
+    ...args.request.approval, idempotency_key: args.idempotency_key,
+    persistence: 'unknown', engine_state_persistence: 'unknown',
+    message: 'Eureka may have started this screen. Check the local receipt against the plan digest and approval reference before taking further action. Do not start another run.' };
+}
+
 // Connect one child, read the catalog and the contract, call the start route, keep the session. params is
 // { args, owner, signal }. The guards (size, lineage ids) ran before this function.
 async function launchJob(params, deps = {}) {
@@ -200,6 +236,7 @@ async function launchJob(params, deps = {}) {
   let retained = false;
   let capture = null;
   let connected = false;
+  let pairDispatched = false;
   try {
     const transport = new Transport(clientOptions(rootResult.root, env, args.capability_id));
     client = new McpClient({ name: 'mindrian-os-eureka-job-session', version: '1.0.0' }, { capabilities: {} });
@@ -233,12 +270,21 @@ async function launchJob(params, deps = {}) {
     const callArguments = route === 'scout_run_workflow'
       ? { capability_id: capability.id, request: args.request }
       : { request: args.request, ...(args.idempotency_key ? { idempotency_key: args.idempotency_key } : {}) };
+    if (params.checkOwner) {
+      const refusal = params.checkOwner();
+      if (refusal) return refusal;
+    }
+    pairDispatched = route === 'scout_start_pair_screen';
     const startedResponse = decodeResponse(await client.callTool({ name: route, arguments: callArguments }, callOptions(callDeadlineMs, signal)), 'Eureka rejected the capability request.');
-    if (!startedResponse.ok) return startedResponse;
+    if (!startedResponse.ok) return pairDispatched ? unknownPairStart(args) : startedResponse;
     const started = startedResponse.result;
-    // The pair screen answers a refusal as a normal result (status refused). It shows the plugin's own sentence.
-    if (capability.id === pairScreen.PAIR_SCREEN_CAPABILITY_ID && started && (started.status === 'refused' || started.status === 'blocked')) {
-      return pairScreen.refusalFor(started.reason);
+    if (pairDispatched) {
+      if (!started?.job_id && (started?.status === 'refused' || started?.status === 'blocked')) {
+        return pairScreen.refusalFor(started.reason);
+      }
+      if (!jobRecord.jobIdOk(started?.job_id) ||
+          !(started.status === 'queued' || started.status === 'running' || TERMINAL.has(started.status)) ||
+          (started.scope_id !== undefined && started.scope_id !== args.request.scope_id)) return unknownPairStart(args);
     }
     if (!started || typeof started.job_id !== 'string' || !started.job_id) {
       return { ok: false, reason: 'engine_invalid_response', message: 'Eureka accepted the start call without returning a job ID.' };
@@ -268,6 +314,7 @@ async function launchJob(params, deps = {}) {
       note: 'This job is held by the MindrianOS MCP process that started it. A finished job can be read again after a restart from its saved record. A job that is still running when the host stops does not resume, and the engine may mark it failed with server_restarted. Poll status, retrieve the result, or request cancellation using the returned job_id. The retained session expires after 30 minutes.',
     };
   } catch (error) {
+    if (pairDispatched) return unknownPairStart(args);
     if (signal && signal.aborted) return { ok: false, reason: 'cancelled', message: 'Eureka job start was cancelled.' };
     // Phase 392 plan 07: a request past the deadline while connected is a timeout, never a start failure.
     if (connected && isRequestTimeout(error)) return engineTimeoutRefusal(callDeadlineMs, 'job start');
@@ -304,11 +351,33 @@ async function startPairScreen(args, extra, deps) {
   // Phase 374 plan 11: the plan step opens an engine child, so a running job of this process is checked first.
   const busyAtPlan = engineBusyRefusal();
   if (busyAtPlan) return busyAtPlan;
-  const owner = identityOf(deps, extra);
+  const owner = projectionOwner(deps, extra);
+  if (!owner) return ownerRefusal();
+  if (owner.sealed) return { ok: false, reason: 'room_sealed', message: 'This room is sealed or archived; no engine projection was created.' };
+  // The inline dialog stays on the planning request. For a deferred card use the SDK request
+  // that passed the actual write-target check, including on the far side of await client.connect.
+  let answeringExtra = extra;
+  function checkOwner(current = answeringExtra, writeRoom) {
+    const live = projectionOwner(deps, current);
+    if (!live || live.sessionId !== owner.sessionId || live.sessionKeyHash !== owner.sessionKeyHash ||
+        live.roomId !== owner.roomId || live.dir !== owner.dir) return ownerRefusal();
+    // Check the observer's prospective write target without touching a room.
+    if (owner.dir) {
+      const target = classifyMcpWriteRoom({ sessionId: live.sessionId, ctx: deps.ctx, walkUp: true });
+      if (!target.ok || !target.dir || path.resolve(target.dir) !== owner.dir) return ownerRefusal();
+    }
+    if (writeRoom) {
+      if (!writeRoom.ok || writeRoom.room_id !== owner.roomId || writeRoom.room_identity?.state !== 'ready' ||
+          !writeRoom.dir || path.resolve(writeRoom.dir) !== owner.dir) return ownerRefusal();
+      answeringExtra = current;
+    }
+    return null;
+  }
 
   const prepareFn = deps.prepare || require('./eureka-graph-prepare-artifacts.cjs').prepare;
   const prepared = await prepareFn({ node_ids: request.node_ids, objective: request.objective }, deps.ctx, extra, deps);
   if (!prepared || !prepared.ok) return prepared || { ok: false, reason: 'projection_failed', message: 'MindrianOS could not prepare this graph projection.' };
+  if (prepared.room_binding?.room_id !== owner.roomId || prepared.room_binding.registry_fallback || checkOwner()) return ownerRefusal();
   const built = pairScreen.buildPairScreenRequest(request, prepared);
   if (!built.ok) return built;
 
@@ -316,9 +385,11 @@ async function startPairScreen(args, extra, deps) {
   if (!planned.ok) return planned;
   const plan = planned.plan;
   const summary = pairScreen.planSummary(plan);
-  const sessionId = resolveEffectiveSessionId(undefined, extra);
+  if (checkOwner()) return ownerRefusal();
 
-  const gate = await mintApprovalGate(deps.server, deps.ctx, sessionId, {
+  let attempted = false;
+  const gate = await mintApprovalGate(deps.server, deps.ctx, owner.sessionId, {
+    checkOwner, ownerDir: owner.dir, pairPlanDigest: plan.plan_digest,
     card: { title: 'Review this plan before it runs.', question: pairScreen.cardBody(summary, pairScreen.DELETE_WORDING, built.cuts) },
     options: [
       { id: 'approve_run', label: 'Run the screen' },
@@ -328,6 +399,10 @@ async function startPairScreen(args, extra, deps) {
     rejecting: ['stop'],
     refusedNote: 'Nothing was started.',
     resolve: async (_chosen, _answer, info) => {
+      if (attempted) return { ok: false, executed: false, reason: 'approval_already_used', status: 'refused' };
+      attempted = true;
+      const refusal = checkOwner();
+      if (refusal) return refusal;
       const approvalRef = info && info.gate_id;
       if (typeof approvalRef !== 'string' || !pairScreen.GATE_ID_RE.test(approvalRef)) {
         return { ok: false, executed: false, reason: 'approval_reference_missing', message: 'The approval has no usable reference, so nothing was started. Plan again.' };
@@ -336,28 +411,36 @@ async function startPairScreen(args, extra, deps) {
       const idempotencyKey = crypto.createHash('sha256').update(plan.plan_digest + ':' + approvalRef, 'utf8').digest('hex');
       const launched = await launchJob({
         args: { capability_id: pairScreen.PAIR_SCREEN_CAPABILITY_ID, request: startRequest, idempotency_key: idempotencyKey },
-        owner, signal: undefined,
+        owner, checkOwner, signal: undefined,
       }, deps);
+      if (launched.status === 'start_unknown') return launched;
       if (launched && launched.reason === 'engine_busy') {
         // Another job began after the plan was shown. Nothing was started; the plan must be made again.
         return { ...launched, executed: false, message: launched.message + ' Nothing was started. Plan again after that job ends.' };
       }
-      return { ...launched, executed: launched.ok === true };
+      return { status: 'refused', ...launched, executed: launched.ok === true };
     },
   });
 
-  return {
-    ok: true, status: 'awaiting_approval', capability_id: pairScreen.PAIR_SCREEN_CAPABILITY_ID,
+  const review = {
+    capability_id: pairScreen.PAIR_SCREEN_CAPABILITY_ID,
     gate_id: gate.gate_id, scope_id: built.request.scope_id, snapshot_id: built.request.snapshot_id,
-    plan_summary: summary, plan_warnings: pairScreen.planWarnings(plan, built.cuts),
+    plan_digest: plan.plan_digest, plan_summary: summary, plan_warnings: pairScreen.planWarnings(plan, built.cuts),
     persistence: 'none', review_required: true,
-    note: 'Show the approval card to the person. Nothing has started. Only an approval starts the run. If the card is lost, for example after a restart, plan again with eureka_capability_start.',
-    ...(gate.resumed ? { inline_result: gate.resumed } : {}),
+  };
+  if (gate.resumed) {
+    const outcome = gate.resumed;
+    const status = outcome.status || (outcome.verdict === 'reject' ? 'declined' : outcome.verdict === 'defer' ? 'deferred' : 'refused');
+    return { ...review, ...outcome, status, inline_result: outcome };
+  }
+  return {
+    ...review, ok: true, status: 'awaiting_approval', approval_card: gate.approval_card, renderer: gate.renderer,
+    note: 'Show the approval card to the person. Nothing has started. Only an approval starts the run. Keep the gate ID and plan digest. If an answer may have been sent, check the existing receipt and do not retry. Only if the lost card was never answered, plan again.',
   };
 }
 
 function notFoundAnswer() {
-  const base = { ok: false, reason: 'job_session_not_found', message: 'No active Eureka MCP session owns this job_id. Jobs cannot resume after the MindrianOS host process restarts; start a new job.' };
+  const base = { ok: false, reason: 'job_session_not_found', message: 'No active Eureka MCP session owns this job_id. The outcome is unknown. Check the original approval and engine receipt before taking further action. Do not start another job.' };
   // Plan 387-05: when the engine is not present, say so, because then no job can have started.
   const engine = resolveEngine(process.env);
   if (engine.state === 'present') return base;
@@ -864,7 +947,7 @@ function register(server, ctx) {
   const deps = { ctx, server };
   registerEurekaTool(server, 'eureka_capability_start', {
     title: 'Start a Catalogued Eureka Job',
-    description: 'Start a catalogued Eureka capability as a background job. The MindrianOS MCP process keeps the Eureka worker session, so status, result and cancel calls reach the live job. For opportunity.run_pair_screen the first call only plans: it runs nothing and returns awaiting_approval with a card, and the run starts only after the person answers yes on that card. Other capabilities start at once. The pair screen needs a local meaning model. Eureka keeps the job and its result for 30 days under MINDRIAN_EUREKA_DATA_DIR or ~/.local/share/mindrian-eureka, clears the saved request at the end, and RS jobs may write vectors to a local cache. MindrianOS keeps a small job record (ids and hashes only), so a finished job can be read again after a host restart. While a job runs, other Eureka calls answer engine_busy until its status or result shows an end state; this holds for one MindrianOS host process only. Sessions last 30 minutes; at most eight are active. This generic tool does not read the MindrianOS graph: send schema-shaped requests.',
+    description: 'Start a catalogued Eureka capability as a background job. The MindrianOS MCP process keeps the Eureka worker session, so status, result and cancel calls reach the live job. For opportunity.run_pair_screen it plans first and starts only after the person approves the card. An unanswered card returns awaiting_approval. An inline answer returns the outcome. For start_unknown, reconcile the existing receipt first. Other capabilities start at once. The pair screen needs a local meaning model. Eureka keeps the job and its result for 30 days under MINDRIAN_EUREKA_DATA_DIR or ~/.local/share/mindrian-eureka, clears the saved request at the end, and RS jobs may write vectors to a local cache. MindrianOS keeps a small job record (ids and hashes only), so a finished job can be read again after a host restart. While a job runs, other Eureka calls answer engine_busy until its status or result shows an end state; this holds for one MindrianOS host process only. Sessions last 30 minutes; at most eight are active. This generic tool does not read the MindrianOS graph: send schema-shaped requests.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: z.object({ capability_id: z.string().min(1).max(160).regex(/^[a-z][a-z0-9_.-]+$/), request: z.record(z.string(), z.unknown()), idempotency_key: z.string().min(1).max(128).optional() }).strict(),
   }, async (args, extra) => { const result = await startCapability(args, extra, deps); return response(result, !result.ok); });
