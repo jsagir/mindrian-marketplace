@@ -818,6 +818,7 @@ async function _scopeDecision(toolName, argsJson, jobScope) {
     scoped_final: false,
     reason: null,
     mintedNest: null,
+    job_id_sent: false,
     scopedJson: undefined,
     room: null,
   };
@@ -871,12 +872,53 @@ async function _scopeDecision(toolName, argsJson, jobScope) {
     delete parsed.shape;
     state.shape_dropped = true;
   }
+  // Quick 261220-ewe (B1, DEC-1, DEC-2): on recommend_chain the pinned job
+  // rides as the top-level job_id (one string), before the nest, and only
+  // here, after every scope gate passed. Theo builds the candidate set from
+  // it; the nest only reorders. A caller job_id is never sent. job_id_sent is
+  // internal (the callTool refusal retry reads it); it is not provenance.
+  if (toolName.split('__').at(-1) === 'recommend_chain' && _isKnownJobId(state.job_id)) {
+    if (_ownKey(parsed, 'job_id')) delete parsed.job_id;
+    parsed.job_id = state.job_id;
+    state.job_id_sent = true;
+  }
   const nest = Object.freeze({ section_kind: section, job_id: state.job_id, request_id: crypto.randomUUID() });
   parsed.nest = nest;
   state.mintedNest = nest;
   state.section_kind = section;
   state.scopedJson = JSON.stringify(parsed);
   return state;
+}
+
+// Quick 261220-ewe: state.job_id is 1 of the 20 JOB_IDS of the job vocabulary.
+// Lazy require; a require failure sends no job_id (the nest still goes).
+function _isKnownJobId(jobId) {
+  if (typeof jobId !== 'string') return false;
+  try {
+    return require('./intent/job-key-payload.cjs').JOB_IDS.includes(jobId);
+  } catch (_e) {
+    return false;
+  }
+}
+
+/**
+ * Quick 261220-ewe (B1, DEC-3): the job_id refusal of a recommend_chain answer.
+ * Theo contract (Theo e3f20ea2): an unknown id refuses with text
+ * 'VALIDATION_FAILED: job_id_unknown: ...', a duplicate with
+ * 'VALIDATION_FAILED: job_id_duplicate: ...'; an older Theo (z.strictObject)
+ * refuses the unknown key with an MCP -32602 text that holds
+ * 'Unrecognized key: "job_id"'. callTool wraps such a text as {text}. Returns
+ * 'job_id_unknown', 'job_id_duplicate', 'unrecognized_key' or null. The text
+ * is read here only; it is never copied. callTool retries exactly once
+ * without job_id on a code, never more.
+ */
+function _jobIdRefusalCode(result) {
+  if (!_isPlainObject(result) || typeof result.text !== 'string') return null;
+  const text = result.text;
+  if (text.indexOf('job_id_unknown') !== -1) return 'job_id_unknown';
+  if (text.indexOf('job_id_duplicate') !== -1) return 'job_id_duplicate';
+  if (/unrecognized/i.test(text) && text.indexOf('job_id') !== -1) return 'unrecognized_key';
+  return null;
 }
 
 /**
@@ -1179,7 +1221,19 @@ async function callTool(toolName, args, opts) {
   if (_need && _need.disclosure && !_prep.disclosure) _prep = Object.assign({}, _prep, { disclosure: _need.disclosure });
   const _scope = (!_needText && _wantsScope(toolName, opts)) ? await _scopeDecision(toolName, _prep.argsJson, opts.jobScope) : null;
   try {
-    return await _dispatchDecided(toolName, opts, _prep, _scope, _writeNotEmpty, _need);
+    const first = await _dispatchDecided(toolName, opts, _prep, _scope, _writeNotEmpty, _need);
+    // Quick 261220-ewe (B1, DEC-3): a job_id refusal on a final attempt that
+    // carried job_id gets exactly one more dispatch without job_id, with the
+    // same nest (same request_id) and a new guard run on the new bytes.
+    const code = (_scope && _scope.job_id_sent === true && _scope.scoped_final === true) ? _jobIdRefusalCode(first) : null;
+    if (code === null) return first;
+    const parsed = JSON.parse(_scope.scopedJson);
+    delete parsed.job_id;
+    _scope.scopedJson = JSON.stringify(parsed);
+    _scope.job_id_sent = false;
+    const second = await _dispatchDecided(toolName, opts, _prep, _scope, _writeNotEmpty, _need);
+    if (_scope.reason === null) _scope.reason = 'job_id_refused:' + code;
+    return second;
   } finally {
     if (_scope) _reportScope(opts, _scope);
   }
@@ -2412,6 +2466,13 @@ const THEO_RUNG_SET = Object.freeze(new Set(['UnDefined', 'IllDefined', 'WellDef
  * (chapterId/section/score/snippet), never a blind row copy, for the same
  * reason plus shape stability.
  *
+ * Quick 261220-ewe (B2, B3): `opts.jobScope` ({job_id, job_source}, local,
+ * never sent itself) makes the recommend call scoped; callTool mints the
+ * top-level job_id and the nest only after its scope gates, and a nest
+ * mismatch or refusal gets one unscoped call. Without it the call is today's.
+ * Theo's `candidate_source` and `job_id` echo go onto next_gate after
+ * options, closed values only; `job_rows` and `job_limits` are not copied.
+ *
  * 354-09 (THEO-01 classification round trip): `opts.rung`, when it is one of
  * THEO_RUNG_SET, is used STRUCTURALLY in place of `_inferRungFromQuestion`'s
  * text heuristic -- the caller already classified the room (a typed enum
@@ -2879,6 +2940,31 @@ function _guidedDirective(chainChoice, named, rung, meaning, allowMeaning) {
   return { questions: [], framework: chainChoice, stage: rung };
 }
 
+// Quick 261220-ewe (B2): the job scope of a brain_ask call, {job_id, job_source}, or null. Read once, in a try
+// (the chain-recommender _jobScopeOf rule). Local only: opts.jobScope itself is never sent.
+function _askJobScope(opts) {
+  try {
+    const js = opts && opts.jobScope;
+    if (!js || typeof js !== 'object' || Array.isArray(js) || typeof js.job_id !== 'string' || js.job_id.length === 0) return null;
+    return { job_id: js.job_id, job_source: typeof js.job_source === 'string' ? js.job_source : null };
+  } catch (_e) {
+    return null;
+  }
+}
+
+// Quick 261220-ewe (B3, DEC-6): candidate_source ('job' or 'problem_type') and job_id (a string, or an array of
+// strings) from a Theo recommend_chain answer onto target, by name, in that order. Anything else is not copied.
+const _CANDIDATE_SOURCES = Object.freeze(['job', 'problem_type']);
+function _copyCandidateKeys(src, target) {
+  if (!src || typeof src !== 'object') return target;
+  if (_CANDIDATE_SOURCES.indexOf(src.candidate_source) !== -1) target.candidate_source = src.candidate_source;
+  const j = src.job_id;
+  if (typeof j === 'string' || (Array.isArray(j) && j.every((x) => typeof x === 'string'))) {
+    target.job_id = Array.isArray(j) ? j.slice() : j;
+  }
+  return target;
+}
+
 async function _composeTheoAsk(payload, question, deps, opts) {
   deps = deps || {};
   const recommend = deps.recommendChain || recommendChain;
@@ -2944,7 +3030,22 @@ async function _composeTheoAsk(payload, question, deps, opts) {
     try {
       // 392-12: the shape rides on recommend_chain with its one type when it
       // rode on brain_ask; a bare call otherwise (today's wire).
-      chainRes = await recommend(rung, 4, shapeOnWire ? { shape: validShape } : undefined);
+      // Quick 261220-ewe (B2, DEC-4, DEC-5): with a job scope the scoped call
+      // goes first (callTool mints job_id and the nest only after its scope
+      // gates) and a nest mismatch or refusal gets exactly one call of today's
+      // exact form (theo-ask scopedWithFallback, lazy require). Without a job
+      // scope the call is today's call, byte for byte.
+      const askJobScope = _askJobScope(opts);
+      if (askJobScope) {
+        const scopedOpts = shapeOnWire ? { shape: validShape, jobScope: askJobScope } : { jobScope: askJobScope };
+        const ran = await require('./feyminto/theo-ask.cjs').scopedWithFallback(
+          () => recommend(rung, 4, scopedOpts),
+          () => recommend(rung, 4, shapeOnWire ? { shape: validShape } : undefined)
+        );
+        chainRes = ran.result;
+      } else {
+        chainRes = await recommend(rung, 4, shapeOnWire ? { shape: validShape } : undefined);
+      }
       if (chainRes == null || chainRes.error || !Array.isArray(chainRes.chain)) {
         chainStatus = 'unreachable';
       } else if (chainRes.chain.length === 0) {
@@ -3065,6 +3166,10 @@ async function _composeTheoAsk(payload, question, deps, opts) {
       guided: _guidedDirective((sortedOptions[0] && sortedOptions[0].framework) || null, _namedFrameworkMention(payload.rows), rung, meaningBlock, allowMeaning),
     };
     out.next_gate = { sub_shape: 'F.1', options: sortedOptions };
+    // Quick 261220-ewe (B3, DEC-6): Theo's candidate_source and job_id echo,
+    // copied by name after options, closed values only. job_rows and
+    // job_limits are not copied. No wording is added.
+    if (chainStatus !== 'unreachable') _copyCandidateKeys(chainRes, out.next_gate);
     const grounding = {
       source: 'theo',
       answer_mode: payload.answer_mode,
@@ -3179,7 +3284,10 @@ async function _composeTheoAsk(payload, question, deps, opts) {
  *   is a THEO_RUNG_SET member (UnDefined/IllDefined/WellDefined/Wicked) or
  *   ignored; opts.shape is a shape packet built by buildShapePacket;
  *   opts.meaningDirective: true lets a sure meaning pick steer the
- *   directive; local only, never sent (plan 411-05, design 4.3)
+ *   directive; local only, never sent (plan 411-05, design 4.3);
+ *   opts.jobScope ({job_id, job_source}, quick 261220-ewe) scopes the
+ *   next_gate recommend_chain call; it is local and never sent itself, and
+ *   callTool mints job_id and the nest only after the scope gates (Part 8)
  * @returns {Promise<object|null>}
  */
 async function ask(question, opts) {
@@ -3240,6 +3348,8 @@ async function _finishAsk(raw, question, opts, wire, pasteCut) {
       shapeSource: wire.shape_source,
       lexiconScope: wire.lexicon_scope,
       meaningDirective: !!(opts && opts.meaningDirective === true),
+      // Quick 261220-ewe (B2): the job scope of the next_gate recommend call; local, never sent itself.
+      jobScope: _askJobScope(opts),
     };
     const composed = await _attachFrameworkClaims(await _composeTheoAsk(raw, question, undefined, composeOpts));
     if (pasteCut.cut > 0) return _withPasteCutDisclosure(composed, 'brain_ask', pasteCut.cut);
@@ -4437,6 +4547,13 @@ function _normalizeBrainProblemType(raw) {
  * caller (`_composeTheoAsk`) already made `problemType` equal to it. Without
  * a shape, or against a Brain that does not advertise it, the wire is
  * today's `{problem_type, max_steps}`, byte for byte.
+ *
+ * Quick 261220-ewe (B1): with `opts.jobScope`, the scoped wire now carries a
+ * top-level `job_id` (the pinned job, one string) before the nest:
+ * `{problem_type, max_steps, job_id, nest}`. callTool mints both, and only
+ * after the scope gates (channel, room, pin, verified destination); this
+ * wrapper never builds either. A job_id refusal from Theo gets one retry
+ * without job_id (callTool, reason job_id_refused:<code>).
  *
  * @param {string} problemType
  * @param {number} [maxSteps]
