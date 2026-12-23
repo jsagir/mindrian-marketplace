@@ -177,6 +177,9 @@ function _rateLimitWaitMs(attemptIndex, retryAfterHeader, baseMs) {
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+// Quick 261223-5bs: the setting of strict mode (Node built-ins only). It loads
+// with this file, so strict mode holds when part8-disposition.cjs cannot load.
+const strictSetting = require('./part8-strict-setting.cjs');
 const SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
 /** @type {Map<string, {promise: Promise<string>, expiresAt: number}>} */
 const sessionCache = new Map();
@@ -572,8 +575,9 @@ function _ownKey(o, k) {
 function _prepareArgsJson(toolName, args) {
   let disclosure = null;
   const ask = function (egressClass) {
-    const d = _part8Disposition({ tool: toolName, egress_class: egressClass }, 'calltool', 'block');
-    if (d.refuse) return { error: 'egress_blocked', tool: toolName, egress_class: egressClass };
+    const refusal = { error: 'egress_blocked', tool: toolName, egress_class: egressClass };
+    const d = _part8Disposition(refusal, 'calltool', 'block');
+    if (d.refuse) return refusal;
     if (!disclosure) disclosure = d.disclosure;
     return null;
   };
@@ -767,8 +771,9 @@ function _needTextRoomCode(room) {
 function _needTextPrecheck(toolName, opts) {
   let disclosure = null;
   const ask = function (egressClass) {
-    const d = _part8Disposition({ tool: toolName, egress_class: egressClass }, 'calltool', 'block');
-    if (d.refuse) return { error: 'egress_blocked', tool: toolName, egress_class: egressClass };
+    const refusal = { error: 'egress_blocked', tool: toolName, egress_class: egressClass };
+    const d = _part8Disposition(refusal, 'calltool', 'block');
+    if (d.refuse) return refusal;
     if (!disclosure) disclosure = d.disclosure;
     return null;
   };
@@ -1039,6 +1044,11 @@ function _decideBytes(toolName, argsJson, writeNotEmpty, prepDisclosure, mintedN
       if (edgeOrBody !== false) {
         beltRefusal = _sproutsRequiredSentinel(toolName, _overBudgetVerdict(edgeOrBody));
         beltVerdict = 'ambiguous';
+      } else if (strictSetting.strictMode()) {
+        // Quick 261223-5bs (owner ruling 2026-12-23, "Block them too"): with
+        // strict mode on, a call that the check is only unsure about is stopped.
+        beltRefusal = _unsureSentinel(toolName, callToolEgressVerdict);
+        beltVerdict = 'ambiguous';
       } else ambiguousDisclosure = {
         verdict: 'ambiguous',
         egress_class: callToolEgressVerdict.class || 'unknown',
@@ -1221,7 +1231,36 @@ async function callTool(toolName, args, opts) {
   if (_need && _need.disclosure && !_prep.disclosure) _prep = Object.assign({}, _prep, { disclosure: _need.disclosure });
   const _scope = (!_needText && _wantsScope(toolName, opts)) ? await _scopeDecision(toolName, _prep.argsJson, opts.jobScope) : null;
   try {
-    const first = await _dispatchDecided(toolName, opts, _prep, _scope, _writeNotEmpty, _need);
+    // Check the transport echo before interpreting a refusal on either attempt.
+    // Old servers can omit the whole block. A partial block cannot identify a reply.
+    const dispatch = async () => {
+      const result = await _dispatchDecided(toolName, opts, _prep, _scope, _writeNotEmpty, _need);
+      if (!_scope?.scoped_final || !result) return result;
+      const expected = _scope.mintedNest;
+      // The action and gap are selected by the top-level job ID, not the
+      // nest. Older servers may omit the nest or reject that ID entirely.
+      if (toolName.split('__').at(-1) === 'recommend_chain') {
+        for (const key of ['job_id', 'no_method', 'job_gap']) {
+          if (!Object.hasOwn(result, key)) continue;
+          const id = key === 'job_id' ? result[key] : result[key]?.job_id;
+          if (!_scope.job_id_sent || !expected || id !== expected.job_id) {
+            _scope.reason = 'response_scope_mismatch';
+            return null;
+          }
+        }
+      }
+      if (!Object.hasOwn(result, 'nest')) return result;
+      const echo = result.nest;
+      if (!expected || !_isPlainObject(echo) || echo.request_id !== expected.request_id ||
+          echo.job_id !== expected.job_id || echo.section_kind !== expected.section_kind) {
+        _scope.reason = 'response_scope_mismatch';
+        return null;
+      }
+      const nest = { ...echo };
+      delete nest.request_id;
+      return { ...result, nest };
+    };
+    const first = await dispatch();
     // Quick 261220-ewe (B1, DEC-3): a job_id refusal on a final attempt that
     // carried job_id gets exactly one more dispatch without job_id, with the
     // same nest (same request_id) and a new guard run on the new bytes.
@@ -1231,7 +1270,7 @@ async function callTool(toolName, args, opts) {
     delete parsed.job_id;
     _scope.scopedJson = JSON.stringify(parsed);
     _scope.job_id_sent = false;
-    const second = await _dispatchDecided(toolName, opts, _prep, _scope, _writeNotEmpty, _need);
+    const second = await dispatch();
     if (_scope.reason === null) _scope.reason = 'job_id_refused:' + code;
     return second;
   } finally {
@@ -1248,6 +1287,7 @@ async function callTool(toolName, args, opts) {
  * a 3xx goes to _part8Disposition as scoped_redirect; by default the dispatch
  * turns unscoped and the next attempt goes at once without a retry slot.
  * With RUNTIME_BLOCKS true the 3xx fails the attempt as a transport failure.
+ * With strict mode on the 3xx returns the scoped_redirect refusal at once.
  */
 async function _dispatchDecided(toolName, opts, _prep, _scope, _writeNotEmpty, _need) {
   let scopedNow = !!(_scope && _scope.mintedNest);
@@ -1347,7 +1387,8 @@ async function _dispatchDecided(toolName, opts, _prep, _scope, _writeNotEmpty, _
       // With RUNTIME_BLOCKS true the attempt fails as a transport failure.
       if (scopedNow && toolRes.status >= 300 && toolRes.status < 400) {
         try { await toolRes.arrayBuffer(); } catch (_e) { /* body already gone */ }
-        const rd = _part8Disposition({ tool: toolName, egress_class: 'scoped_redirect' }, 'calltool', 'block');
+        const redirectRefusal = { error: 'egress_blocked', tool: toolName, egress_class: 'scoped_redirect', token_class: null, reason: 'Theo answered with a redirect to another address, so nothing more was sent.' };
+        const rd = _part8Disposition(redirectRefusal, 'calltool', 'block');
         if (!rd.refuse) {
           const r = unscope('scoped_redirect');
           if (r) return r.refused;
@@ -1355,6 +1396,8 @@ async function _dispatchDecided(toolName, opts, _prep, _scope, _writeNotEmpty, _
           attempt -= 1;
           continue;
         }
+        // Quick 261223-5bs: strict mode refuses once, with no second attempt.
+        if (strictSetting.strictMode()) return redirectRefusal;
         if (attempt < retryMax) {
           await _sleep(baseMs * Math.pow(3, attempt));
           continue;
@@ -1578,8 +1621,8 @@ const _NEED_TEXT_SENDER_KEYS = Object.freeze({
 async function needTextCall(tool, fields) {
   const base = typeof tool === 'string' ? tool.split('__').at(-1) : '';
   if (!Object.prototype.hasOwnProperty.call(_NEED_TEXT_SENDER_KEYS, base)) {
-    const d = _part8Disposition({ tool: tool, egress_class: 'need_text_refused' }, 'calltool', 'block');
-    if (d.refuse) return { error: 'egress_blocked', tool: tool, egress_class: 'need_text_refused' };
+    const refusal = { error: 'egress_blocked', tool: tool, egress_class: 'need_text_refused' };
+    if (_part8Disposition(refusal, 'calltool', 'block').refuse) return refusal;
     return callTool(tool, fields);
   }
   const args = {};
@@ -1926,17 +1969,42 @@ function _overBudgetVerdict(outcome) {
 // healthy allow loads nothing new. If the switch cannot load, the call
 // proceeds, except the Brain write carve-out (owner ruling 2026-11-08). A
 // reversal of the switch must also revisit this fallback.
+//
+// Quick 261223-5bs: with strict mode on, the fallback refuses too, and a
+// refusal object that goes to the caller gets strict_note, the sentence that
+// names how to turn strict mode off (never on a Brain write, which is refused
+// in both modes).
 function _part8Disposition(refusal, site, verdict) {
+  const out = _askSwitch(refusal, site, verdict);
+  const sentinel = refusal && (refusal._sentinel || refusal);
+  if (out.refuse && sentinel && sentinel.error && sentinel.egress_class !== 'write_blocked' && strictSetting.strictMode()) {
+    sentinel.strict_note = strictSetting.REFUSED_NOTE;
+  }
+  return out;
+}
+
+function _askSwitch(refusal, site, verdict) {
   try {
     return require('./part8-disposition.cjs').decide(refusal, { site: site, verdict: verdict });
   } catch (_e) {
     const egressClass = (refusal && refusal.egress_class) || 'unknown';
-    if (egressClass === 'write_blocked') return { refuse: true, disclosure: null };
+    if (egressClass === 'write_blocked' || strictSetting.strictMode()) return { refuse: true, disclosure: null };
     return {
       refuse: false,
       disclosure: { verdict: verdict, egress_class: egressClass, tool: refusal && refusal.tool, disposition: 'proceeded' },
     };
   }
+}
+
+// Quick 261223-5bs: the refusal of a call that the check is only unsure about.
+function _unsureSentinel(toolName, verdict) {
+  return _copyLexiconScope({
+    error: 'egress_blocked',
+    tool: toolName,
+    egress_class: (verdict && verdict.class) || 'unknown',
+    token_class: null,
+    reason: 'The privacy check was not sure about this question, so it was not sent to Theo. Ask it in general method terms.',
+  }, verdict);
 }
 
 function _egressBlockedSentinel(toolName, verdict) {
@@ -3544,11 +3612,16 @@ const DESTINATION_CACHE_MS = 60000;
 // Codex round 1 M1: one deadline over the whole check, the session init
 // included (callTool's timeoutMs covers only the tools/call fetch).
 const DESTINATION_DEADLINE_MS = 1500;
+// Quick 261223-65n: how long after a check that got no answer the one
+// background re-read starts (_destinationRecheckLater).
+const DESTINATION_RECHECK_MS = 5000;
 let _destHostedOrigin = HOSTED_THEO_ORIGIN;
 let _destNow = Date.now;
 let _destCache = null; // frozen {ok, reason, at}
 let _destInflight = null; // the shared read of a cache miss (codex round 1 M2)
 let _destGeneration = 0; // a seam reset makes an older in-flight read stale
+let _destRecheckMs = DESTINATION_RECHECK_MS;
+let _destRecheckTimer = null; // the waiting background re-read
 
 function _destStripSlash(url) {
   return url.replace(/\/+$/, '');
@@ -3624,6 +3697,9 @@ async function _destinationHealthRead() {
  * seconds per process. Overlapping cache misses share one read and one
  * verdict. A non-hosted origin fails origin before any read: the verdict
  * checks origin first, so the read cannot change the result. Never throws.
+ * A check that got no answer (health_unreachable) also starts one background
+ * re-read. The cache is tested before the in-flight read, so a caller gets
+ * the failed entry at once and never waits for the background read.
  */
 async function _destinationCheckCached() {
   const t = _destNow();
@@ -3638,6 +3714,7 @@ async function _destinationCheckCached() {
     if (generation === _destGeneration) {
       _destCache = result;
       _destInflight = null;
+      if (result.reason === 'health_unreachable') _destinationRecheckLater(result, generation);
     }
     return result;
   })();
@@ -3646,14 +3723,58 @@ async function _destinationCheckCached() {
 }
 
 /**
+ * Quick 261223-65n: one slow health read must not remove the job scope for 60
+ * seconds. DESTINATION_RECHECK_MS after a check that got no answer, this makes
+ * ONE re-read behind the talk and replaces the failed entry when the read
+ * completes with a yes or a no. A second failure changes nothing and starts
+ * no further read: the failed entry then lives out its 60 seconds.
+ *
+ * Why a background read and not a plain 5 second expiry: after an expiry the
+ * next scoped call would read again and wait up to 1500 ms, as often as every
+ * 5 seconds for as long as Theo is slow.
+ *
+ * The timer has unref, so it does not hold a one-shot process. The body never
+ * rejects: an unhandled rejection stops the MCP server process.
+ */
+function _destinationRecheckLater(failed, generation) {
+  clearTimeout(_destRecheckTimer);
+  _destRecheckTimer = setTimeout(() => {
+    _destRecheckTimer = null;
+    if (generation !== _destGeneration || _destCache !== failed || _destInflight) return;
+    const run = (async () => {
+      let result = failed;
+      try {
+        const at = _destNow();
+        const v = destinationVerdict(await _destinationHealthRead(), getBrainUrl());
+        result = Object.freeze({ ok: v.ok, reason: v.ok ? null : v.reason, at });
+      } catch (_e) {
+        result = failed;
+      }
+      if (generation === _destGeneration) {
+        _destInflight = null;
+        if (result.reason !== 'health_unreachable') _destCache = result;
+      }
+      return result;
+    })();
+    _destInflight = run;
+  }, _destRecheckMs);
+  if (_destRecheckTimer && typeof _destRecheckTimer.unref === 'function') _destRecheckTimer.unref();
+}
+
+/**
  * Test seam: clear the cache and any in-flight read, swap the clock (opts.now,
- * a function that returns ms) and point the hosted origin at a local test
- * server (opts.hostedOrigin). A missing option restores the default.
+ * a function that returns ms), point the hosted origin at a local test
+ * server (opts.hostedOrigin) and set the delay of the background re-read
+ * (opts.recheckMs). It cancels a waiting background re-read. A missing option
+ * restores the default.
  */
 function _resetDestinationForTest(opts) {
   const o = opts || {};
   _destNow = typeof o.now === 'function' ? o.now : Date.now;
   _destHostedOrigin = typeof o.hostedOrigin === 'string' && o.hostedOrigin.length > 0 ? o.hostedOrigin : HOSTED_THEO_ORIGIN;
+  _destRecheckMs = Number.isFinite(o.recheckMs) && o.recheckMs >= 0 ? o.recheckMs : DESTINATION_RECHECK_MS;
+  clearTimeout(_destRecheckTimer);
+  _destRecheckTimer = null;
   _destGeneration += 1;
   _destInflight = null;
   _destCache = null;
@@ -4915,7 +5036,8 @@ async function sendPacket(packet, opts) {
   //         - 'block' verdict -> refuse the send, returning the same soft-degrade
   //           sentinel the unreachable path uses; best-effort log brain_egress_blocked.
   //         - 'ambiguous' verdict -> belt posture: the hook is the gate, so do NOT
-  //           double-prompt; best-effort log brain_egress_ambiguous and allow through.
+  //           double-prompt; best-effort log brain_egress_ambiguous and allow through
+  //           (refused when strict mode is on, quick 261223-5bs).
   //       The whole belt is wrapped so a belt-INTERNAL error degrades to the
   //       existing behavior (the hook remains the primary). It NEVER throws and
   //       NEVER opens a Brain wire to judge.
@@ -4946,6 +5068,10 @@ async function sendPacket(packet, opts) {
         source_path: 'system:brain-packet',
       });
       // belt posture: allow the hook to have been the gate; do not double-prompt.
+      // Quick 261223-5bs (owner ruling 2026-12-23): strict mode stops it here.
+      if (strictSetting.strictMode() && _part8Disposition(
+        { tool: 'brain_packet', egress_class: _verdict.class || 'unknown', token_class: null }, 'packet', 'ambiguous'
+      ).refuse) return { advice: null, reason: 'egress_blocked' };
     }
   } catch (_e) {
     // belt-internal error degrades to existing behavior (the hook is the primary, D-02).

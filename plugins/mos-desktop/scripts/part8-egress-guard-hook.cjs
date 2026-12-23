@@ -10,6 +10,8 @@
  * disclosure line. The verdict logic below is unchanged and still decides what
  * the line says. 1 carve-out: a Brain write (class write_blocked) keeps its
  * exit 2 (owner ruling 2026-11-08, 'the Brain stores nothing').
+ * Quick 261223-5bs (owner ruling 2026-12-23): when the user turned strict mode
+ * on (~/.mindrian/privacy.json), every one of these paths exits 2 again.
  *
  * Phase 196-04 (PB8-04/05/08) -- the Part-8 runtime egress PreToolUse hook.
  * ==========================================================================
@@ -231,6 +233,17 @@ function setDisclosureFromVerdict(verdictObj) {
   disclosureCtx.token_class = (verdictObj && verdictObj.token_class) || null;
 }
 
+// Quick 261223-5bs: true when the user turned strict mode on. The setting
+// module (Node built-ins only) loads with this file, so the answer does not
+// depend on part8-disposition.cjs. If the module is not there, the choice
+// cannot be read and the default (proceed) holds.
+let strictSetting = null;
+try { strictSetting = require(path.join(LIB_CORE, 'part8-strict-setting.cjs')); } catch (_) { /* see above */ }
+
+function strictOn() {
+  return strictSetting !== null && strictSetting.strictMode() === true;
+}
+
 // Quick 261215-q02: the one deny function. It asks the one switch
 // (lib/core/part8-disposition.cjs, required lazily so a healthy allow loads
 // nothing new). refuse true keeps the old refusal (the message on stderr, exit
@@ -249,13 +262,17 @@ function block(message) {
     refuse = !!(out && out.refuse === true);
   } catch (_) {
     // The switch cannot load: proceed (owner ruling 2026-12-15), except the
-    // Brain write carve-out (owner ruling 2026-11-08). A reversal of the
-    // switch must also revisit this fallback.
-    refuse = disclosureCtx.egress_class === 'write_blocked';
+    // Brain write carve-out (owner ruling 2026-11-08) and strict mode (quick
+    // 261223-5bs). A reversal of the switch must also revisit this fallback.
+    refuse = disclosureCtx.egress_class === 'write_blocked' || strictOn();
   }
   if (!refuse) process.exit(0);
-  process.stderr.write(message);
-  if (!message.endsWith('\n')) process.stderr.write('\n');
+  try {
+    process.stderr.write(message);
+    if (!message.endsWith('\n')) process.stderr.write('\n');
+    // A write is refused in both modes, so the way to turn strict mode off would not help there.
+    if (disclosureCtx.egress_class !== 'write_blocked' && strictOn()) process.stderr.write(strictSetting.REFUSED_NOTE + '\n');
+  } catch (_) { /* a failed write never skips the exit */ }
   process.exit(2);
 }
 
@@ -269,6 +286,8 @@ function block(message) {
 // a healthy run loads nothing new. A failing log write never changes the exit.
 // ---------------------------------------------------------------------------
 const OUTAGE_LOG_PATH = path.join(LIB_CORE, 'part8-outage-log.cjs');
+const UNSURE_SENTENCE = 'The privacy check was not sure about this question, so it was not sent to Theo. Ask it in general method terms.';
+const UNAVAILABLE_SENTENCE = 'Canon Part 8: the egress guard could not run (reason guard_unavailable). Nothing was sent.';
 
 // Plan 386-27: the sprouts_required message and the shape test come from
 // lib/core/part8-split-route.cjs (plan 386-42). Required lazily, on the paths
@@ -352,7 +371,7 @@ function guardUnavailable(toolName, toolInput, mode) {
     // A failing log never changes a verdict.
   }
   if (isProvablyEmptyPayload(toolInput)) return allow();
-  return block('Canon Part 8: the egress guard could not run (reason guard_unavailable). Nothing was sent.');
+  return block(UNAVAILABLE_SENTENCE);
 }
 
 // ---------------------------------------------------------------------------
@@ -619,6 +638,11 @@ function main() {
       disclosureCtx.egress_class = 'sprouts_required'; // quick 261215-q02: the line names the outcome, as callTool does
       return block(splitRouteMessage());
     }
+    // Quick 261223-5bs (owner ruling 2026-12-23, "Block them too"): with strict
+    // mode on, a question that the check is only unsure about stops on every
+    // route, whether or not brain-client.cjs can load. A direct connector has
+    // its own wire, so the Brain-less allow below would not be safe for it.
+    if (strictOn()) return block(UNSURE_SENTENCE);
     if (shimBacked && SHIM_BACKED_AMBIGUOUS_ALLOW_CLASSES.has(klass)) {
       return allow();
     }
@@ -707,7 +731,8 @@ function runParent() {
     try {
       return guardUnavailable(payload && typeof payload.tool_name === 'string' ? payload.tool_name : '', payload ? payload.tool_input : undefined, 'hook_uncaught');
     } catch (_e) {
-      return process.exit(0); // quick 261215-q02: log-only, the hook blocks nothing
+      if (strictOn()) return block(UNAVAILABLE_SENTENCE);
+      return process.exit(0); // quick 261215-q02: log-only unless strict mode is on (261223-5bs)
     }
   }
 }
@@ -734,7 +759,8 @@ function failureExit() {
   try {
     return guardUnavailable(armed.toolName, armed.toolInput, 'hook_uncaught');
   } catch (_) {
-    return process.exit(0); // quick 261215-q02: log-only, the hook blocks nothing
+    if (strictOn()) return block(UNAVAILABLE_SENTENCE);
+    return process.exit(0); // quick 261215-q02: log-only unless strict mode is on (261223-5bs)
   }
 }
 

@@ -29,11 +29,16 @@
  * Never a payload byte, never the verdict reason (a block reason can hold the
  * matched pattern).
  *
+ * STRICT MODE (quick 261223-5bs, owner ruling 2026-12-23): a user can turn the
+ * refusals back on, also for a question that the check is only unsure about.
+ * lib/core/part8-strict-setting.cjs holds the setting and its one rule;
+ * strictMode() there reads it on each call.
+ *
  * LOCATION: ~/.mindrian/telemetry/part8-egress-disclosure.log, computed at
  * call time so a test can set HOME.
  *
- * LOAD SAFETY: Node built-ins only and no other require, so it loads when the
- * guard chain is broken. Callers require it lazily, on the refusal path only.
+ * LOAD SAFETY: Node built-ins and part8-strict-setting.cjs (built-ins only),
+ * so it loads when the guard chain is broken. Callers require it lazily, on the refusal path only.
  * decide() never throws. A failing write never changes the return.
  *
  * No em-dashes. License: BSL 1.1.
@@ -42,6 +47,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { strictMode, strictSettingPath } = require('./part8-strict-setting.cjs');
 
 const RUNTIME_BLOCKS = false;
 
@@ -111,7 +117,7 @@ function decide(refusal, meta) {
     if (!egressClass) egressClass = verdict === 'outage' ? 'guard_unavailable' : 'unknown';
     const tokenClass = typeof r.token_class === 'string' && r.token_class ? r.token_class : null;
 
-    if (ALWAYS_REFUSED_CLASSES.indexOf(egressClass) !== -1) {
+    if (ALWAYS_REFUSED_CLASSES.indexOf(egressClass) !== -1 || strictMode()) {
       _writeLine(site, tool, verdict, egressClass, tokenClass, 'refused');
       return { refuse: true, disclosure: null };
     }
@@ -129,8 +135,8 @@ function decide(refusal, meta) {
     if (typeof r.lexicon_scope === 'string' && r.lexicon_scope) disclosure.lexicon_scope = r.lexicon_scope;
     return { refuse: false, disclosure: disclosure };
   } catch (_e) {
-    return { refuse: RUNTIME_BLOCKS, disclosure: null };
+    return { refuse: RUNTIME_BLOCKS || strictMode(), disclosure: null };
   }
 }
 
-module.exports = { RUNTIME_BLOCKS, SITES, decide };
+module.exports = { RUNTIME_BLOCKS, SITES, decide, strictMode, strictSettingPath };

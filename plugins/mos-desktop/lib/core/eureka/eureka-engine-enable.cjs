@@ -13,9 +13,11 @@
  * --approved-via cli|gate, --deep, --json, --help.
  *
  * Phase 395 plan 11 (--setup, the one-step setup): without --approved-via it prints the consent card and
- * runs nothing (exit 2). With it, runEngineSetup runs the engine's own public setup script
+ * runs nothing (exit 2). While ENGINE_DOWNLOAD_AVAILABLE is false it prints one sentence instead of the card
+ * (exit 1). With it, runEngineSetup runs the engine's own setup script
  * (github.com/jsagir/mindrian-eureka, scripts/setup-mindrianos.sh or .ps1, Apache-2.0), pinned to the engine
- * commit EUREKA_SETUP_COMMIT (owner ruling 34: one commit per MindrianOS release). That script reaches
+ * commit EUREKA_SETUP_COMMIT (owner ruling 34: one commit per MindrianOS release). The repository is private
+ * for now (owner, 2026-12-23), so the download answers 404 until it opens (step unavailable). That script reaches
  * GitHub, PyPI, the PyTorch index and Hugging Face, and it downloads the meaning model. The plugin vendors
  * no engine code. The result comes from the last line of the script, then from the disk (the --path step).
  *
@@ -73,7 +75,18 @@ const OFFLINE_KEYS = Object.freeze(['UV_OFFLINE', 'HF_HUB_OFFLINE', 'TRANSFORMER
 const SIZE_NOTE = 'audit estimate, NOT CHECKED: mcp-server alone 100 to 250 MB; over 1 GB with modern-encoder';
 const ENABLE = '/mos:eureka enable engine';
 
-// Phase 395 plan 11: the one-step setup (--setup). The engine repository is public (Apache-2.0).
+// quick 261223-c3x: ENGINE_DOWNLOAD_AVAILABLE is the ONE switch for every offer of the download setup.
+// Owner ruling 2026-12-23: the engine repository stays private for now, so the setup is not offered. Set it to true
+// when the engine is public; that brings back the card, the installer question, the Fix line of the check and the
+// help lines exactly as they were. The setup and eureka commands ask this module (exit 1 closed, exit 2 card).
+// Three static texts cannot read it, so change them in the same commit: README.md (section Eureka),
+// docs/integrations/mindrian-eureka-engine.md and commands/eureka.md (then build the skill mirrors).
+// While it is false: --path works as before, and an approved --setup still runs and reports honestly.
+const ENGINE_DOWNLOAD_AVAILABLE = false;
+const ENGINE_NOT_PUBLIC = 'The Eureka engine is not publicly available yet, MindrianOS works without it, and if you already have an engine folder you can connect it with ' + ENABLE + ' --path <folder>.';
+
+// Phase 395 plan 11: the one-step setup (--setup). The engine repository (Apache-2.0) is private for now (owner,
+// 2026-12-23), so the download below answers 404 until it opens. The setup then says so (step unavailable).
 // Owner ruling 34: the setup steps are pinned per MindrianOS release. EUREKA_SETUP_COMMIT is the full
 // 40-character commit of mindrian-eureka whose setup scripts were tested for this version. A release that
 // moves the pin changes ONLY this line (docs/RELEASE-CEREMONY-RULING-SYSTEM.md, RULE 5 note). Never a branch name.
@@ -107,6 +120,8 @@ const SETUP_STEP_TEXT = Object.freeze({
   // WR-08 (395-11 review): the tools step fails for a missing curl or git and for a failed uv install
   tools: ['A tool that the setup needs is missing or could not be installed (curl, git or uv).', 'Install the tool that the setup named above (curl, git or uv), then run ' + ENABLE + ' --setup again'],
   download: ['The setup steps could not be downloaded from raw.githubusercontent.com.', 'Check the network or the proxy, then run ' + ENABLE + ' --setup again'],
+  // quick 261223-65n: the address answers 401, 403 or 404 (setupOutcome gives this step its own headline)
+  unavailable: ['The setup steps are not open to download, so nothing was installed. Nothing is wrong with your network or your computer.', 'Nothing to repair. MindrianOS works without the engine. If you already have an engine folder, run ' + ENABLE + ' --path <folder>'],
   engine: ['The engine code could not be downloaded.', 'Check the network or the proxy, then run ' + ENABLE + ' --setup again'],
   packages: ['The Python packages could not be installed.', 'Check the network or the proxy, then run ' + ENABLE + ' --setup again'],
   model: ['The meaning model could not be downloaded.', 'Check the network or the proxy, then run ' + ENABLE + ' --setup again'],
@@ -117,7 +132,8 @@ const SETUP_STEP_TEXT = Object.freeze({
 // ~/.bashrc.bak or ~/.zshrc.bak. The plugin cannot change the pinned script, so it keeps a copy first.
 const SHELL_BACKUP_KEEP = '<name>.bak.mindrian-';
 const SHELL_START_FILES = Object.freeze(['.zshrc', '.bashrc']);
-const ABSENT_FIX = ENABLE + ' --setup (one step; it shows what it reaches and downloads before it runs), or ' + ENABLE + ' --path <folder> for an engine folder you already have';
+const ABSENT_FIX = (ENGINE_DOWNLOAD_AVAILABLE ? ENABLE + ' --setup (one step; it shows what it reaches and downloads before it runs), or ' : '')
+  + ENABLE + ' --path <folder> for an engine folder you already have';
 
 const USAGE = [
   'Usage: ' + ENABLE + ' [flags]',
@@ -126,7 +142,7 @@ const USAGE = [
   '  --forget                remove the saved setting (data, cache and environment stay)',
   '  --data                  list what the engine writes, with sizes (deletes nothing)',
   '  --sync                  prepare the Python packages (the one network step; needs approval)',
-  '  --setup                 one step: get and set up the engine with its own setup script (card first; needs approval)',
+  ...(ENGINE_DOWNLOAD_AVAILABLE ? ['  --setup                 one step: get and set up the engine with its own setup script (card first; needs approval)'] : []),
   '  --extras LIST           package groups for --sync: mcp-server (always), modern-encoder, reference-encoder, hmm',
   '  --approved-via cli|gate record that you approved the grant card',
   '  --deep                  with --check: run the engine own health check (offline)',
@@ -261,7 +277,7 @@ function setupParts(env, root, result) {
   else if (nodeCheck && nodeCheck.ok === false) node = nodeCheck.detail;
   return [
     '1 Python packages: ' + packages,
-    '2 Model folder (the approved --setup downloads it, or you place it; the engine never downloads one by itself): ' + model,
+    '2 Model folder (' + (ENGINE_DOWNLOAD_AVAILABLE ? 'the approved --setup downloads it, or ' : '') + 'you place it; the engine never downloads one by itself): ' + model,
     '3 Node.js 22 or newer for some workers: ' + node,
   ];
 }
@@ -291,7 +307,7 @@ function buildReport(env, deps) {
     }
   } else {
     const d = resolver.describeEngineState({ state: engine.state, cause: engine.cause });
-    facts.sentence = d.sentence;
+    facts.sentence = engine.state === 'absent' && !ENGINE_DOWNLOAD_AVAILABLE ? ENGINE_NOT_PUBLIC : d.sentence;
     facts.fix = engine.state === 'absent' ? ABSENT_FIX : d.fix;
   }
   facts.setup_parts = setupParts(env, engine.state === 'present' ? engine.root : null, result);
@@ -316,7 +332,9 @@ function reportLines(facts) {
     for (const f of facts.families) lines.push('  ' + f.family + ': ' + f.status + ' (needs ' + f.needs.join(', ') + ')');
   }
   // WR-09 (395-11 review): this report also follows a finished --setup, which prepared parts 1 and 2
-  lines.push('Setup has three parts. --sync prepares part 1; --setup prepares parts 1 and 2. Each runs only after you approve its card.');
+  lines.push(ENGINE_DOWNLOAD_AVAILABLE
+    ? 'Setup has three parts. --sync prepares part 1; --setup prepares parts 1 and 2. Each runs only after you approve its card.'
+    : 'Setup has three parts. --sync prepares part 1, and it runs only after you approve its card.');
   for (const part of facts.setup_parts) lines.push('  ' + part);
   return lines;
 }
@@ -390,17 +408,33 @@ function setupEnvironment(env) {
 
 // WR-08 (395-11 review): no "curl | bash" pipe. A missing curl, a failed download or an empty file gives a
 // result line with its own step; only a complete download runs. $0 is the pinned script address.
+// Quick 261223-65n: curl exit 22 with 401, 403 or 404 means that the script is not open to download. The code
+// alone does not decide: a proxy that refuses the tunnel is another curl exit status, and that is a network failure.
 const POSIX_SETUP_RUNNER = [
   'command -v curl >/dev/null 2>&1 || { echo "EUREKA_SETUP: FAIL tools curl is missing; install curl, then run again"; exit 1; }',
   'f=$(mktemp "${TMPDIR:-/tmp}/mindrian-eureka-setup.XXXXXX") || { echo "EUREKA_SETUP: FAIL download no temporary file could be made"; exit 1; }',
   'trap \'rm -f "$f"\' EXIT',
-  'curl -fsSL "$0" -o "$f" && [ -s "$f" ] || { echo "EUREKA_SETUP: FAIL download the setup steps could not be downloaded (network or proxy?)"; exit 1; }',
+  'code=$(curl -fsSL "$0" -o "$f" -w \'%{http_code}\'); rc=$?',
+  'if [ "$rc" -eq 22 ]; then case "$code" in 401|403|404) echo "EUREKA_SETUP: FAIL unavailable HTTP $code"; exit 1 ;; esac; fi',
+  'if [ "$rc" -ne 0 ] || [ ! -s "$f" ]; then echo "EUREKA_SETUP: FAIL download the setup steps could not be downloaded (network or proxy?)"; exit 1; fi',
   'bash "$f"',
 ].join('\n');
 
+// The same rule on Windows (quick 261223-65n): fetch first, name the failure, and run the text only when it came.
+// Single quotes only: Node passes the whole string as one argument with no shell.
+const WINDOWS_SETUP_RUNNER = [
+  '$mosText = $null',
+  'try { $mosText = Invoke-RestMethod -Uri \'' + SETUP_SCRIPT_WINDOWS + '\' -ErrorAction Stop } catch { '
+    + '$mosCode = 0; try { $mosCode = [int]$_.Exception.Response.StatusCode } catch { $mosCode = 0 }; '
+    + 'if (@(401, 403, 404) -contains $mosCode) { Write-Output (\'EUREKA_SETUP: FAIL unavailable HTTP \' + $mosCode) } '
+    + 'else { Write-Output \'EUREKA_SETUP: FAIL download the setup steps could not be downloaded (network or proxy?)\' }; exit 1 }',
+  'if ([string]::IsNullOrWhiteSpace([string]$mosText)) { Write-Output \'EUREKA_SETUP: FAIL download the setup steps could not be downloaded (network or proxy?)\'; exit 1 }',
+  'iex $mosText',
+].join('; ');
+
 function setupCommand(platform) {
   if (platform === 'win32') {
-    return { command: 'powershell.exe', args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm ' + SETUP_SCRIPT_WINDOWS + ' | iex'] };
+    return { command: 'powershell.exe', args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', WINDOWS_SETUP_RUNNER] };
   }
   return { command: 'bash', args: ['-c', POSIX_SETUP_RUNNER, SETUP_SCRIPT_POSIX] };
 }
@@ -683,8 +717,8 @@ function modeSync(o, env, deps) {
 }
 
 // The last line of the setup script: "EUREKA_SETUP: OK <folder>", "EUREKA_SETUP: OK engine-only <folder>"
-// or "EUREKA_SETUP: FAIL <step> <reason>", step one of tools, download (the plugin runner), engine, packages,
-// model, doctor, connect.
+// or "EUREKA_SETUP: FAIL <step> <reason>", step one of tools, download (the plugin runner), unavailable (the
+// plugin runner: the script is not open to download), engine, packages, model, doctor, connect.
 // WR-02 (395-11 review): the text is the stdout tail only; colour codes are removed, and the result is the last
 // line that starts with EUREKA_SETUP: (a later progress or warning line does not hide it).
 const ANSI_CODES = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
@@ -769,6 +803,11 @@ function setupOutcome(env, deps, res) {
     const saved = modePath({ path: folder, json: false }, env, deps);
     return { exitCode: saved.exitCode, stdout: head + '\n' + (saved.stdout || ''), stderr: saved.stderr || '' };
   }
+  // quick 261223-65n: no step name and no code here; nothing on the person's side failed
+  if (parsed.form === 'fail' && parsed.step === 'unavailable') {
+    const text = SETUP_STEP_TEXT.unavailable;
+    return { exitCode: 1, stdout: '', stderr: errorLines('The Eureka engine is not publicly available yet.', text[0], text[1]).join('\n') + '\n' };
+  }
   if (parsed.form === 'fail') {
     const text = SETUP_STEP_TEXT[parsed.step] || ['The setup stopped at a step that MindrianOS does not know.', ENABLE + ' --setup'];
     const why = text[0] + (parsed.reason ? ' The setup said: ' + parsed.reason : '');
@@ -810,6 +849,10 @@ function modeSetup(o, env, deps) {
   }
   const platform = (deps && deps.platform) || process.platform;
   if (o.approvedVia === null) {
+    if (!ENGINE_DOWNLOAD_AVAILABLE) {
+      const closed = { kind: 'engine_setup_unavailable', available: false, message: ENGINE_NOT_PUBLIC };
+      return { exitCode: 1, stdout: (o.json ? JSON.stringify(closed, null, 2) : ENGINE_NOT_PUBLIC) + '\n', stderr: '' };
+    }
     const card = setupCardFacts(env, platform);
     const body = o.json ? JSON.stringify(card, null, 2) : setupCardLines(card).join('\n');
     return { exitCode: 2, stdout: body + '\n', stderr: 'Approval needed. Nothing was run. Show the card, then run again with --approved-via cli or gate.\n' };
@@ -859,7 +902,7 @@ function main(argv) {
   return emit(result);
 }
 
-module.exports = { run, main, runEngineSync, runEngineDoctor, runEngineSetup, setupCommand, parseSetupLine, EUREKA_SETUP_COMMIT };
+module.exports = { run, main, runEngineSync, runEngineDoctor, runEngineSetup, setupCommand, parseSetupLine, EUREKA_SETUP_COMMIT, ENGINE_DOWNLOAD_AVAILABLE, ENGINE_NOT_PUBLIC };
 
 if (require.main === module) {
   main(process.argv.slice(2));
